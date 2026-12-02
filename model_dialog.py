@@ -6,7 +6,7 @@
 
 import threading
 
-from PyQt6.QtCore import Qt, pyqtSignal, QSize
+from PyQt6.QtCore import Qt, pyqtSignal, QSize, QTimer, QPoint
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QComboBox, QPushButton, QProgressBar, QMessageBox,
@@ -53,7 +53,8 @@ class ModelManagerDialog(QDialog):
     """浏览 / 下载 / 删除本机 Ollama 模型。"""
 
     library_ready = pyqtSignal(list, str)
-    tags_ready = pyqtSignal(list, str)
+    tags_ready = pyqtSignal(list, str, str)
+    size_ready = pyqtSignal(str, str)
     pull_progress = pyqtSignal(int, int, str)
     pull_finished = pyqtSignal(bool, str)
     delete_finished = pyqtSignal(bool, str)
@@ -70,6 +71,15 @@ class ModelManagerDialog(QDialog):
         self._library = []
         self._tags = []
         self._busy = False
+        # 模型名 -> 默认版本体积文本；首页没有体积，只能逐个详情页抓
+        self._sizes = {}
+        self._size_pending = set()
+        self._size_queue = []
+        self._size_running = False
+        # 滚动结束后再补抓体积，单次定时器避免拖动时反复触发
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setSingleShot(True)
+        self._scroll_timer.timeout.connect(self._prefetch_sizes)
 
         self._build_ui()
         self._wire_signals()
@@ -85,7 +95,8 @@ class ModelManagerDialog(QDialog):
 
         tip = QLabel(
             "右边是 Ollama 官方库里的全部模型，选中后可挑参数版本下载到本机；"
-            "下载完成会自动切换并使用。模型存放在本程序自己的目录，不影响你原有的 Ollama。")
+            "下载完成会自动切换并使用。模型存放在本程序自己的目录，不影响你原有的 Ollama。"
+            "列表里模型后面的体积是默认版本的大小，具体版本见下方「版本」下拉。")
         tip.setObjectName("hint")
         tip.setWordWrap(True)
         outer.addWidget(tip)
@@ -168,11 +179,13 @@ class ModelManagerDialog(QDialog):
     def _wire_signals(self):
         self.library_ready.connect(self._on_library_ready)
         self.tags_ready.connect(self._on_tags_ready)
+        self.size_ready.connect(self._on_size_ready)
         self.pull_progress.connect(self._on_pull_progress)
         self.pull_finished.connect(self._on_pull_finished)
         self.delete_finished.connect(self._on_delete_finished)
         self.library_list.currentItemChanged.connect(self._on_library_selected)
         self.installed_list.currentItemChanged.connect(self._on_installed_selected)
+        self.library_list.verticalScrollBar().valueChanged.connect(self._on_scroll)
 
     # ---------- 数据加载 ----------
 
@@ -211,10 +224,85 @@ class ModelManagerDialog(QDialog):
         for name in self._library:
             if keyword and keyword not in name.lower():
                 continue
-            item = QListWidgetItem(name)
+            item = QListWidgetItem(self._with_size(name))
             item.setData(Qt.ItemDataRole.UserRole, name)
             item.setSizeHint(QSize(0, 26))
             self.library_list.addItem(item)
+        # 体积只能逐个详情页抓，先给列表里看得见的几个补上
+        self._prefetch_sizes()
+
+    def _with_size(self, name: str) -> str:
+        size = self._sizes.get(name, "")
+        return "{}　{}".format(name, size) if size else name
+
+    def _visible_range(self):
+        """列表当前可见的行范围。
+
+        用 indexAt 取视口首行：QListWidget 默认 ScrollPerItem 模式，
+        滚动条的值是行号而不是像素，按像素换算会一直停在顶部。
+        """
+        total = self.library_list.count()
+        if total == 0:
+            return 0, 0
+        first = self.library_list.indexAt(QPoint(0, 0))
+        top = first.row() if first.isValid() else 0
+        rows = max(1, self.library_list.viewport().height() // 26)
+        return top, min(total, top + rows + 4)
+
+    def _on_scroll(self, _value):
+        """滚动停下后再补抓新露出来的模型，避免拖动过程中反复计算范围。"""
+        self._scroll_timer.start(350)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._prefetch_sizes()
+
+    def _prefetch_sizes(self, limit: int = 12):
+        """把可见行里还没体积的模型排进队列，由单个后台线程串行抓取。
+
+        首页没有体积数据，只能一模型一次详情页请求；串行 + 队列可避免
+        一次向官方发上百个并发请求。
+        """
+        if not self.library_list.isVisible():
+            return
+        top, bottom = self._visible_range()
+        added = 0
+        for i in range(top, bottom):
+            item = self.library_list.item(i)
+            name = item.data(Qt.ItemDataRole.UserRole) if item else ""
+            if (not name or name in self._sizes or name in self._size_pending
+                    or name in self._size_queue):
+                continue
+            self._size_queue.append(name)
+            added += 1
+            if added >= limit:
+                break
+        if self._size_queue and not self._size_running:
+            self._size_running = True
+            threading.Thread(target=self._size_worker, daemon=True).start()
+
+    def _size_worker(self):
+        """后台串行抓体积，抓到就发信号回主线程改列表文字。"""
+        while self._size_queue:
+            name = self._size_queue.pop(0)
+            self._size_pending.add(name)
+            size = ollama_catalog.fetch_size_label(name)
+            try:
+                self.size_ready.emit(name, size or "")
+            except RuntimeError:
+                # 对话框已销毁，停止后续抓取
+                return
+        self._size_running = False
+
+    def _on_size_ready(self, name: str, size: str):
+        self._size_pending.discard(name)
+        self._sizes[name] = size
+        if not size:
+            return
+        for i in range(self.library_list.count()):
+            item = self.library_list.item(i)
+            if item.data(Qt.ItemDataRole.UserRole) == name:
+                item.setText(self._with_size(name))
 
     def _on_library_selected(self, current, _previous):
         if current is None:
@@ -229,12 +317,21 @@ class ModelManagerDialog(QDialog):
 
         def work():
             tags, desc = ollama_catalog.fetch_model(name)
-            self.tags_ready.emit(tags, desc)
+            self.tags_ready.emit(tags, desc, name)
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _on_tags_ready(self, tags, desc):
+    def _on_tags_ready(self, tags, desc, name):
         self._tags = tags
+        # 详情页里已经有体积了，顺手回填列表，省一次请求
+        size = ollama_catalog.size_label(tags)
+        if size:
+            self._sizes[name] = size
+            self._size_pending.discard(name)
+            for i in range(self.library_list.count()):
+                item = self.library_list.item(i)
+                if item.data(Qt.ItemDataRole.UserRole) == name:
+                    item.setText(self._with_size(name))
         self.tag_combo.clear()
         for info in tags:
             label = info["tag"]

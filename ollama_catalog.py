@@ -99,6 +99,39 @@ def fetch_model(name: str, timeout: float = 15.0):
     return tags, desc.strip()
 
 
+def pick_default_size(tags):
+    """从版本列表里挑默认下载版本的体积：latest 优先，其次第一个带体积的版本。"""
+    for info in tags:
+        if info.get("tag") == "latest" and info.get("size"):
+            return info["size"]
+    for info in tags:
+        if info.get("size"):
+            return info["size"]
+    return ""
+
+
+def size_label(tags) -> str:
+    """给界面用的体积文字；只有 cloud 标签的云端推理模型没有本地体积，返回「云端」。"""
+    size = pick_default_size(tags)
+    if size:
+        return size
+    if any((info.get("tag") or "").startswith("cloud") for info in tags):
+        return "云端"
+    return ""
+
+
+def fetch_size_label(name: str, timeout: float = 10.0) -> str:
+    """取某个模型默认版本的体积文字（如 4.7GB、云端）；拿不到返回空串。
+
+    库首页不含体积，只有模型详情页才有，所以这里要单独抓一次详情页。
+    """
+    try:
+        tags, _ = fetch_model(name, timeout)
+    except Exception:
+        return ""
+    return size_label(tags)
+
+
 def delete_model(name: str, host: str = None, timeout: float = 20.0):
     """删除本机已安装的模型，失败时抛异常。"""
     base = (host or cfg.OLLAMA_HOST).rstrip("/")
