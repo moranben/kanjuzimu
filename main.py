@@ -1,0 +1,318 @@
+# -*- coding: utf-8 -*-
+"""主程序：启动字幕窗口、音频采集线程和转录翻译线程。"""
+
+import os
+import queue
+import sys
+import threading
+import time
+
+import paths
+
+
+def _register_runtime_dlls():
+    """把随包的 CUDA 运行库加入 dll 搜索路径。
+
+    必须在导入 ctranslate2（由 transcriber 间接引入）之前执行，
+    否则 N 卡机器加载推理引擎时会找不到 cuBLAS / cuDNN。
+    """
+    runtime = os.path.join(paths.app_dir(), "runtime")
+    if os.path.isdir(runtime) and hasattr(os, "add_dll_directory"):
+        try:
+            os.add_dll_directory(runtime)
+        except OSError:
+            pass
+
+
+_register_runtime_dlls()
+
+from PyQt6.QtWidgets import QApplication
+
+import config as cfg
+import ollama_launcher
+import settings
+from audio_capture import AudioCapture
+from devices import available_devices
+from subtitle_window import SubtitleWindow
+from transcriber import Transcriber
+from translator import Translator
+
+
+def engine_short_label() -> str:
+    """按钮上显示的引擎标识。"""
+    conf = settings.resolved(settings.load())
+    return "本地" if conf["is_local"] else "云端"
+
+
+def setup_console():
+    """安装版没有控制台，把输出重定向到日志文件，避免 print 写入空流报错。"""
+    if not paths.is_frozen():
+        return None
+    log_path = os.path.join(paths.log_dir(), "app.log")
+    try:
+        # 超过 2MB 轮转一次，防止日志无限增长
+        if os.path.isfile(log_path) and os.path.getsize(log_path) > 2 * 1024 * 1024:
+            os.replace(log_path, log_path + ".1")
+    except OSError:
+        pass
+    try:
+        stream = open(log_path, "a", encoding="utf-8", buffering=1)
+    except OSError:
+        # 日志目录不可写时退化为丢弃输出，避免 print 写入空流崩溃
+        stream = open(os.devnull, "w", encoding="utf-8")
+    sys.stdout = stream
+    sys.stderr = stream
+    return stream
+
+
+def pipeline(segment_queue: queue.Queue, window: SubtitleWindow):
+    """转录 + 翻译工作线程：逐句处理音频片段并推送到字幕窗。
+
+    队列里三种消息：
+      - numpy 数组：待处理的音频片段
+      - ("LANG", 语言代码)：切换语言
+      - ("DEVICE", 设备代码)：切换计算设备
+    """
+    lang = cfg.SOURCE_LANG
+    device = cfg.WHISPER_DEVICE
+    transcriber = None
+
+    try:
+        transcriber = Transcriber(lang, device)
+    except Exception as exc:
+        print("[流水线] 语音模型加载失败: {}".format(exc))
+        window.show_status("语音模型加载失败：{}".format(exc))
+        return
+
+    # 翻译服务由程序自己拉起；未安装引擎或模型缺失时先处理，避免每句都报错
+    translate_on = True
+    # 配了云端就以云端为主，本地 Ollama 只作为回落备胎：
+    # 这种情况下不该逼用户去装引擎或下 4.4GB 模型
+    cloud_mode = not settings.resolved(settings.load())["is_local"]
+    # 本地引擎用哪个模型由设置决定，可能是用户在模型管理里下载的新模型
+    local_model = settings.resolved(settings.load())["local_model"]
+    # 云端模式下本地 Ollama 只是回落备胎，状态栏不能再说"正在启动本地翻译服务"，
+    # 否则用户会以为刚才的设置没生效
+    fallback_note = ""
+
+    if cloud_mode:
+        window.show_status("正在连接云端翻译：{}".format(settings.describe(settings.load())))
+    else:
+        window.show_status("正在启动本地翻译服务...")
+    service_ok, _proc, service_msg = ollama_launcher.ensure_ready(log=print)
+    print("[服务] {}".format(service_msg))
+
+    if not service_ok:
+        if cloud_mode:
+            print("[服务] 本地引擎不可用，仅使用云端翻译")
+            fallback_note = "（本地回落不可用）"
+        else:
+            translate_on = False
+            window.show_status("未安装翻译引擎，仅显示原文")
+            window.prompt_engine_install(service_msg)
+    elif not ollama_launcher.has_model(local_model):
+        if cloud_mode:
+            # 云端模式下本地模型只用于回落，不下就不下，避免白占磁盘
+            print("[模型] 本地无 {}，云端模式下不自动下载，回落将不可用".format(
+                local_model))
+            fallback_note = "（本地回落未就绪）"
+        else:
+            # 安装包不预置翻译模型，首次使用时自动下载
+            print("[模型] 未找到 {}，开始下载".format(local_model))
+            window.show_status("正在下载翻译模型 {}（首次使用，请耐心等待）...".format(
+                local_model))
+
+            def report(done, total, state):
+                if total:
+                    window.show_status("正在下载 {} {:.0f}%（{:.1f} / {:.1f} GB）".format(
+                        local_model, done * 100.0 / total,
+                        done / 1073741824.0, total / 1073741824.0))
+                else:
+                    window.show_status("正在下载 {}：{}".format(local_model, state))
+
+            pulled, pull_msg = ollama_launcher.pull_model(local_model, on_progress=report)
+            print("[模型] {}".format(pull_msg))
+            if pulled:
+                window.show_status("翻译模型就绪")
+            else:
+                translate_on = False
+                window.show_status("翻译模型下载失败，仅显示原文")
+
+    translator = Translator()
+    if cloud_mode:
+        window.show_status("云端翻译就绪：{}{}".format(
+            settings.describe(settings.load()), fallback_note))
+    else:
+        window.show_status("翻译引擎就绪：" + translator.status_text())
+    print("[流水线] 就绪，等待音频片段...")
+
+    while True:
+        item = segment_queue.get()
+
+        # 处理语言 / 设备 / 翻译引擎切换指令
+        if isinstance(item, tuple) and len(item) == 2 and item[0] in (
+                "LANG", "DEVICE", "TRANSLATE"):
+            kind, value = item
+
+            # 翻译引擎切换：只重建翻译器，不必重载语音模型
+            if kind == "TRANSLATE":
+                window.show_status("正在应用新的翻译引擎...")
+                try:
+                    config_data = settings.resolved(settings.load())
+                    if not config_data["is_local"]:
+                        # 云端也要有本地兜底，确保回落时不用再等模型冷启动
+                        ollama_launcher.ensure_ready(log=print)
+                    translator = Translator(config_data)
+                    translate_on = True
+                    window.bridge.engine_label.emit(engine_short_label())
+                    window.show_status("翻译引擎已切换：" + translator.status_text())
+                    print("[流水线] 翻译引擎已切换: {}".format(translator.status_text()))
+                except Exception as exc:
+                    window.show_status("翻译引擎初始化失败，详见日志")
+                    print("[流水线] 翻译引擎初始化失败: {}".format(exc))
+                continue
+
+            try:
+                label = "语言" if kind == "LANG" else "计算设备"
+                window.show_status("正在切换{}，加载模型...".format(label))
+                # 用当前 lang + device 重建，避免切换一项丢失另一项
+                transcriber = Transcriber(
+                    value if kind == "LANG" else lang,
+                    value if kind == "DEVICE" else device,
+                )
+                if kind == "LANG":
+                    lang = value
+                    name = {"en": "英译中", "ja": "日译中"}.get(value, value)
+                    window.show_status("已切换为" + name)
+                    print("[流水线] 语言已切换为 {}".format(name))
+                else:
+                    device = value
+                    name = "显卡" if value == "cuda" else "处理器"
+                    window.show_status("已切换到" + name)
+                    print("[流水线] 计算设备已切换为 {}".format(name))
+            except Exception as exc:
+                window.show_status("切换失败，详见日志")
+                print("[流水线] 切换失败: {}".format(exc))
+            finally:
+                # 恢复按钮：无论成功失败都解除置灰，并回写实际生效的状态
+                window.bridge.lang_label.emit(lang)
+                window.bridge.device_label.emit(device)
+                window.bridge.busy.emit(False)
+            continue
+
+        if item is None:
+            break
+
+        audio = item
+        started = time.perf_counter()
+        src_name = "日文" if lang == "ja" else "英文"
+        window.show_status("收到音频，正在识别" + src_name + "...")
+        print("[流程] 收到音频片段，开始识别")
+
+        try:
+            source_text = transcriber.transcribe(audio)
+            asr_time = time.perf_counter() - started
+            if not source_text:
+                window.show_status("识别结果为空，已跳过")
+                print("[流程] 识别结果为空，跳过（{:.2f}秒）".format(asr_time))
+                continue
+
+            print("[流程] 识别完成 {:.2f}秒 | {}: {}".format(asr_time, src_name, source_text))
+
+            if translate_on:
+                window.show_status("识别完成 {:.2f}秒，正在翻译成中文...".format(asr_time))
+                chinese = translator.translate(source_text, lang)
+                total_time = time.perf_counter() - started
+                trans_time = total_time - asr_time
+
+                window.show_subtitle(source_text, chinese)
+                window.show_status(
+                    "完成 · 识别 {:.2f}秒 + 翻译 {:.2f}秒 = 共 {:.2f}秒".format(
+                        asr_time, trans_time, total_time)
+                )
+                print("[流程] 翻译完成 {:.2f}秒，总计 {:.2f}秒".format(trans_time, total_time))
+                print("[字幕] {} | {}".format(source_text, chinese))
+            else:
+                window.show_subtitle(source_text, "（未安装翻译引擎，仅显示原文）")
+                window.show_status("仅识别完成 {:.2f}秒".format(asr_time))
+                print("[字幕] {} | （未翻译）".format(source_text))
+        except Exception as exc:
+            window.show_status("处理失败，详见日志")
+            print("[流水线] 处理片段失败: {}".format(exc))
+
+
+def main():
+    setup_console()
+    lang_name = {"en": "英译中", "ja": "日译中"}.get(cfg.SOURCE_LANG, cfg.SOURCE_LANG)
+    print("=" * 50)
+    initial = settings.resolved(settings.load())
+    print("看剧字幕（{}）当前语言: {}".format(
+        "本地离线" if initial["is_local"] else "云端 " + settings.describe(settings.load()),
+        lang_name))
+    print("程序目录: {}".format(paths.app_dir()))
+    print("日志目录: {}".format(paths.log_dir()))
+    print("=" * 50)
+
+    # 检测计算设备
+    devices, device_info = available_devices()
+    print("[设备检测] {}".format(device_info))
+    print("[可选设备] {}".format(devices))
+
+    app = QApplication(sys.argv)
+    # 主窗口是 Tool 类型，不带 WA_QuitOnClose；设置对话框、消息框这类次级窗口反而
+    # 带这个属性。若开启"关掉最后一个窗口就退出"，关掉任意一个弹窗都会被误判成
+    # 最后一个窗口，整个程序直接退出（表现为保存设置后闪退）。
+    # 改为只在用户点关闭按钮时显式退出，见 SubtitleWindow.closeEvent。
+    app.setQuitOnLastWindowClosed(False)
+
+    segment_queue = queue.Queue()
+    window = SubtitleWindow()
+    window.set_devices(devices, device_info)
+
+    # 按钮点击 -> 置灰按钮并把切换指令放入队列，由工作线程安全处理
+    def on_lang_clicked(new_lang):
+        window.set_busy(True)
+        segment_queue.put(("LANG", new_lang))
+
+    def on_device_clicked(new_device):
+        window.set_busy(True)
+        segment_queue.put(("DEVICE", new_device))
+
+    window.bridge.lang_changed.connect(on_lang_clicked)
+    window.bridge.device_changed.connect(on_device_clicked)
+    window.set_engine_label(engine_short_label())
+
+    def on_engine_changed():
+        """设置已保存，交给工作线程重建翻译器。"""
+        segment_queue.put(("TRANSLATE", None))
+
+    window.bridge.engine_changed.connect(on_engine_changed)
+    window.show()
+
+    capture = None
+    try:
+        capture = AudioCapture(segment_queue)
+        capture.start()
+    except Exception as exc:
+        print("[音频] 捕获启动失败: {}".format(exc))
+        window.show_status("音频捕获启动失败：{}".format(exc))
+
+    worker = threading.Thread(
+        target=pipeline, args=(segment_queue, window), daemon=True, name="pipeline"
+    )
+    worker.start()
+
+    try:
+        code = app.exec()
+    finally:
+        if capture is not None:
+            capture.stop()
+        segment_queue.put(None)
+        # 只关闭本程序拉起的服务，用户自己的 Ollama 不受影响
+        ollama_launcher.stop_spawned()
+        print("[退出] 已清理资源")
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

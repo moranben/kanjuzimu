@@ -1,0 +1,50 @@
+看剧字幕 第三方组件许可声明
+================================
+
+本软件在本地完成语音识别与字幕翻译，运行过程中不上传任何音频数据。
+以下为随软件分发的第三方组件及其许可协议，完整许可文本见各组件的官方项目页。
+
+--------------------------------------------------------------------------------
+1. Qt for Python (PyQt6)  ——  GPL v3
+   版权归 Riverbank Computing Limited 所有。
+   本软件的图形界面基于 PyQt6 构建。GPL v3 要求以该库构建的程序同样以 GPL v3
+   方式提供源码。若需以闭源商业方式分发，须另行取得 Riverbank 的商业许可，
+   或改用 LGPL 许可的 PySide6。
+
+2. Whisper 语音识别模型 (faster-whisper-small / small.en)  ——  MIT
+   版权归 OpenAI 所有，由 Systran 转换为 CTranslate2 格式。
+
+3. faster-whisper  ——  MIT
+   版权归 SYSTRAN S.A. 所有。
+
+4. CTranslate2  ——  MIT
+   版权归 SYSTRAN S.A. 所有。
+
+5. Qwen2.5-7B 语言模型  ——  Apache License 2.0
+   版权归阿里巴巴集团（Alibaba Cloud）所有。
+   Apache 2.0 允许商业使用，但须保留本声明与许可副本。
+
+6. Ollama  ——  MIT
+   版权归 Ollama Inc. 所有。
+
+7. PyAudioWPatch  ——  MIT
+   版权归 Shiguredo Inc. 与 fork 维护者所有。
+
+8. PyAV / FFmpeg  ——  BSD-3-Clause（PyAV）、LGPL/GPL（FFmpeg，按编译选项）
+   版权归 PyAV contributors 与 FFmpeg 项目所有。
+
+9. NumPy  ——  BSD-3-Clause
+   版权归 NumPy Developers 所有。
+
+10. tokenizers  ——  Apache License 2.0
+    版权归 Hugging Face Inc. 所有。
+
+11. huggingface_hub  ——  Apache License 2.0
+    版权归 Hugging Face Inc. 所有。
+
+--------------------------------------------------------------------------------
+分发注意
+--------------------------------------------------------------------------------
+· 本文件须随安装包一同分发，不得删除。
+· 若以闭源方式对外销售，请先处理第 1 项（PyQt6）的许可问题。
+· Qwen2.5 采用 Apache 2.0，商业使用需在软件内保留模型归属说明。
