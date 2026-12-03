@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import QApplication
 import config as cfg
 import ollama_launcher
 import settings
+import updater
 from audio_capture import AudioCapture
 from devices import available_devices
 from subtitle_window import SubtitleWindow
@@ -73,8 +74,10 @@ def pipeline(segment_queue: queue.Queue, window: SubtitleWindow):
       - ("LANG", 语言代码)：切换语言
       - ("DEVICE", 设备代码)：切换计算设备
     """
-    lang = cfg.SOURCE_LANG
-    device = cfg.WHISPER_DEVICE
+    # 语言与设备沿用上次退出时的选择，没记录过才用 config 默认值
+    ui = settings.ui_state()
+    lang = ui["lang"]
+    device = ui["device"] or cfg.WHISPER_DEVICE
     transcriber = None
 
     try:
@@ -243,7 +246,8 @@ def pipeline(segment_queue: queue.Queue, window: SubtitleWindow):
 
 def main():
     setup_console()
-    lang_name = {"en": "英译中", "ja": "日译中"}.get(cfg.SOURCE_LANG, cfg.SOURCE_LANG)
+    ui = settings.ui_state()
+    lang_name = {"en": "英译中", "ja": "日译中"}.get(ui["lang"], ui["lang"])
     print("=" * 50)
     initial = settings.resolved(settings.load())
     print("看剧字幕（{}）当前语言: {}".format(
@@ -288,6 +292,22 @@ def main():
 
     window.bridge.engine_changed.connect(on_engine_changed)
     window.show()
+
+    def check_update():
+        """后台查一次 GitHub 最新发布。
+
+        断网、超时、接口异常一律静默——本地模式必须保证离线可用，
+        检查更新不能变成启动阻塞或错误弹窗。
+        """
+        info = updater.check(cfg.APP_VERSION)
+        if not info:
+            return
+        try:
+            window.bridge.update_ready.emit(info)
+        except RuntimeError:
+            pass  # 窗口已销毁，忽略
+
+    threading.Thread(target=check_update, daemon=True, name="update-check").start()
 
     capture = None
     try:

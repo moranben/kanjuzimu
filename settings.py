@@ -87,7 +87,75 @@ def default_settings() -> dict:
         "fallback_local": True,
         # 本地引擎用哪个模型，留空表示用 config.py 里的默认值
         "local_model": "",
+        # 界面参数：-1 / 0 / 空串 表示还没设置过，启动时回落到 config.py 默认值
+        "ui_opacity": -1,
+        "ui_max_speech_sec": 0,
+        "ui_lang": "",
+        "ui_device": "",
     }
+
+
+_UI_KEYS = {
+    "opacity": "ui_opacity",
+    "max_speech_sec": "ui_max_speech_sec",
+    "lang": "ui_lang",
+    "device": "ui_device",
+}
+
+
+def ui_state() -> dict:
+    """界面参数的当前值，没保存过的项补成 config.py 里的默认值。
+
+    这里统一做范围校验：配置文件被手改坏、或旧版本留下来的异常值时，
+    界面不会拿到越界的初值。
+    """
+    data = load()
+    try:
+        opacity = int(data.get("ui_opacity", -1))
+    except (TypeError, ValueError):
+        opacity = -1
+    if not 0 <= opacity <= 100:
+        opacity = int(round(cfg.WINDOW_OPACITY * 100))
+
+    try:
+        seconds = int(data.get("ui_max_speech_sec", 0))
+    except (TypeError, ValueError):
+        seconds = 0
+    if not cfg.MAX_SPEECH_SEC_MIN <= seconds <= cfg.MAX_SPEECH_SEC_MAX:
+        seconds = int(round(cfg.MAX_SPEECH_MS / 1000))
+
+    lang = (data.get("ui_lang") or "").strip()
+    if lang not in cfg.LANG_MODELS:
+        lang = cfg.SOURCE_LANG
+
+    return {
+        "opacity": opacity,
+        "max_speech_sec": seconds,
+        "lang": lang,
+        # 设备是否真的可用由 devices 检测结果决定，这里只管记住用户的选择
+        "device": (data.get("ui_device") or "").strip(),
+    }
+
+
+def save_ui(**kwargs) -> None:
+    """只更新界面参数，其余配置（含加密后的密钥）原样保留。
+
+    写盘失败不抛异常：界面参数丢一次不影响使用，不值得为它弹窗。
+    """
+    data = load()
+    changed = False
+    for name, value in kwargs.items():
+        key = _UI_KEYS.get(name)
+        if key is None or data.get(key) == value:
+            continue
+        data[key] = value
+        changed = True
+    if not changed:
+        return
+    try:
+        save(data)
+    except OSError:
+        pass
 
 
 def settings_path() -> str:

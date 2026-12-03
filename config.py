@@ -96,3 +96,11 @@ HISTORY_LIMIT = 50
 HISTORY_VISIBLE = 4
 # 滚轮一格滚动多少像素，约等于半条字幕
 HISTORY_SCROLL_STEP = 48
+
+# ---------- 版本与更新 ----------
+# 改版本号时这三处要一致：这里、packaging/version_info.txt、packaging/installer.iss
+APP_VERSION = "1.0.0"
+GITHUB_REPO = "moranben/kanjuzimu"
+# 查最新发布；GitHub 匿名接口每小时限 60 次，只在启动时查一次
+UPDATE_API = "https://api.github.com/repos/{}/releases/latest".format(GITHUB_REPO)
+UPDATE_PAGE = "https://github.com/{}/releases/latest".format(GITHUB_REPO)

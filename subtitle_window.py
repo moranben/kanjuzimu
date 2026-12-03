@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """置顶双语字幕悬浮窗：英文在上，中文在下，可拖动、可关闭。"""
 
-from PyQt6.QtCore import Qt, pyqtSignal, QObject, QPointF, QEvent, QRectF
+from PyQt6.QtCore import Qt, pyqtSignal, QObject, QPointF, QEvent, QRectF, QTimer
 from PyQt6.QtGui import (
     QFont, QPainter, QColor, QPen, QBrush, QPainterPath, QTextLayout, QTextOption,
 )
@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
 import webbrowser
 
 import config as cfg
+import settings
 
 
 class OutlineLabel(QLabel):
@@ -292,6 +293,8 @@ class SubtitleBridge(QObject):
     ask_engine = pyqtSignal(str)
     engine_changed = pyqtSignal()
     engine_label = pyqtSignal(str)
+    # 检查更新在后台线程完成，用 object 直接传发布信息字典
+    update_ready = pyqtSignal(object)
 
 LANG_LABELS = {"en": "英", "ja": "日"}
 # 计算设备的显示名（内部代码仍是 cpu / cuda，只影响界面文字）
@@ -311,14 +314,26 @@ class SubtitleWindow(QWidget):
         self.bridge.device_label.connect(self.set_device)
         self.bridge.ask_engine.connect(self._on_ask_engine)
         self.bridge.engine_label.connect(self.set_engine_label)
+        self.bridge.update_ready.connect(self.set_update_info)
         self._drag_pos = None
-        self._lang = cfg.SOURCE_LANG
-        self._device = cfg.WHISPER_DEVICE
+        # 上次关掉前调过的界面参数（透明度/句长/语言/设备），没有记录则用 config 默认值
+        self._ui = settings.ui_state()
+        self._lang = self._ui["lang"]
+        self._device = self._ui["device"] or cfg.WHISPER_DEVICE
         self._available_devices = [("cpu", "处理器")]
         self._gpu_info = ""
         # 字幕历史：[(原文, 译文), ...]，_pending 记录回看期间又来了几条新字幕
         self._history = []
         self._pending = 0
+        # 状态行原文：发现新版本时要在它后面追加提示，不能把原状态丢了
+        self._status_text = "就绪，等待音频..."
+        # 待提示的新版本信息；为空表示没有更新
+        self._update_info = None
+        # 界面参数改动很密（拖滑块会连发几十次），攒一下再写盘
+        self._ui_dirty = {}
+        self._ui_timer = QTimer(self)
+        self._ui_timer.setSingleShot(True)
+        self._ui_timer.timeout.connect(self._flush_ui)
         self._init_ui()
 
     def _init_ui(self):
@@ -329,7 +344,7 @@ class SubtitleWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self._bg_alpha = self._alpha_for(int(round(cfg.WINDOW_OPACITY * 100)))
+        self._bg_alpha = self._alpha_for(self._ui["opacity"])
         self.setFixedWidth(cfg.WINDOW_WIDTH)
         self.setMinimumHeight(cfg.WINDOW_HEIGHT)
         self.setMaximumHeight(cfg.WINDOW_MAX_HEIGHT)
@@ -385,9 +400,8 @@ class SubtitleWindow(QWidget):
         top = QHBoxLayout()
         top.setSpacing(6)
         # 底色滑块：只调背景透明度，文字与控件保持实色，拖动即时生效
-        # 不做持久化，下次启动回到 config 里的默认值
         # 整组控件垫一层深色胶囊，否则白画面下浅色标签和滑块会彻底消失
-        init_op = int(round(cfg.WINDOW_OPACITY * 100))
+        init_op = self._ui["opacity"]
         self.opacity_box = QWidget()
         self.opacity_box.setObjectName("opacityBox")
         self.opacity_box.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -427,8 +441,7 @@ class SubtitleWindow(QWidget):
         self.length_spin = QSpinBox()
         self.length_spin.setObjectName("length")
         self.length_spin.setRange(cfg.MAX_SPEECH_SEC_MIN, cfg.MAX_SPEECH_SEC_MAX)
-        init_sec = int(round(cfg.MAX_SPEECH_MS / 1000))
-        init_sec = max(cfg.MAX_SPEECH_SEC_MIN, min(init_sec, cfg.MAX_SPEECH_SEC_MAX))
+        init_sec = self._ui["max_speech_sec"]
         self.length_spin.setValue(init_sec)
         self.length_spin.setSuffix(" 秒")
         # 隐藏上下箭头，样式在深色胶囊里更好控；用键盘或滚轮调整
@@ -468,7 +481,7 @@ class SubtitleWindow(QWidget):
         self.device_btn.setEnabled(False)
         self.device_btn.clicked.connect(self._toggle_device)
         top.addWidget(self.device_btn)
-        self.lang_btn = QPushButton(LANG_LABELS.get(cfg.SOURCE_LANG, "英"))
+        self.lang_btn = QPushButton(LANG_LABELS.get(self._lang, "英"))
         self.lang_btn.setObjectName("lang")
         self.lang_btn.setToolTip("点击切换 英译中 / 日译中")
         self.lang_btn.clicked.connect(self._toggle_language)
@@ -541,6 +554,7 @@ class SubtitleWindow(QWidget):
         new_lang = "ja" if self._lang == "en" else "en"
         self.set_language(new_lang)
         self.bridge.lang_changed.emit(new_lang)
+        self._queue_ui(lang=new_lang)
 
     def _open_translate_settings(self):
         """打开翻译引擎设置；配置有变化就通知工作线程重建翻译器。"""
@@ -583,6 +597,7 @@ class SubtitleWindow(QWidget):
             return
         idx = codes.index(self._device)
         new_device = codes[(idx + 1) % len(codes)]
+        self._queue_ui(device=new_device)
         self.bridge.device_changed.emit(new_device)
 
     def set_device(self, device: str):
@@ -596,6 +611,7 @@ class SubtitleWindow(QWidget):
         self._bg_alpha = self._alpha_for(value)
         self.opacity_value.setText("{}%".format(value))
         self.update()
+        self._queue_ui(opacity=value)
 
     def _on_length_changed(self, seconds: int):
         """把句长上限写回配置。
@@ -605,6 +621,19 @@ class SubtitleWindow(QWidget):
         下一轮判断就会直接切出去。
         """
         cfg.MAX_SPEECH_MS = seconds * 1000
+        self._queue_ui(max_speech_sec=seconds)
+
+    def _queue_ui(self, **kwargs):
+        """攒一批界面参数改动，600ms 没有新改动再落盘。"""
+        self._ui_dirty.update(kwargs)
+        self._ui_timer.start(600)
+
+    def _flush_ui(self):
+        """把攒下来的界面参数写进配置文件。"""
+        if not self._ui_dirty:
+            return
+        pending, self._ui_dirty = self._ui_dirty, {}
+        settings.save_ui(**pending)
 
     @staticmethod
     def _alpha_for(value: int) -> int:
@@ -669,6 +698,12 @@ class SubtitleWindow(QWidget):
         if event.type() == QEvent.Type.Wheel:
             self.wheelEvent(event)
             return True
+        # 有新版本时，状态行当链接用：点一下看更新说明
+        if (obj is self.status_label and self._update_info
+                and event.type() == QEvent.Type.MouseButtonRelease
+                and event.button() == Qt.MouseButton.LeftButton):
+            self._show_update_dialog()
+            return True
         return super().eventFilter(obj, event)
 
     def wheelEvent(self, event):
@@ -720,8 +755,54 @@ class SubtitleWindow(QWidget):
         lay.activate()
 
     def _set_status(self, text: str):
-        self.status_label.setText(text)
+        """状态行更新；发现新版本时在末尾追加一句可点击的提示。
+
+        更新提示不单独占一行，是因为状态行会被识别进度反复改写，
+        这里每次重写都重新追加，提示才不会一闪而过。
+        """
+        self._status_text = text
+        line = text
+        if self._update_info:
+            line = "{}　·　发现新版本 {}，点此查看".format(
+                text, self._update_info.get("tag", ""))
+        self.status_label.setText(line)
         self.update()
+
+    def set_update_info(self, info):
+        """后台线程查到新版本后回主线程：记下来并刷新状态行。"""
+        if not info:
+            return
+        self._update_info = info
+        self.status_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.status_label.setToolTip(
+            "发现新版本 {}，点击查看更新内容\n{}".format(
+                info.get("tag", ""), info.get("url", "")))
+        self._set_status(self._status_text)
+        print("[更新] 发现新版本 {}（当前 {}）".format(
+            info.get("tag"), cfg.APP_VERSION))
+
+    def _show_update_dialog(self):
+        """点状态行弹出更新说明，可直接打开 GitHub 发布页。"""
+        info = self._update_info
+        if not info:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("发现新版本")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText("{} 已发布（当前 {}）".format(info.get("tag"), cfg.APP_VERSION))
+        box.setInformativeText("{}\n\n发布页：{}".format(
+            info.get("name") or "点「去下载」打开发布页",
+            info.get("url") or cfg.UPDATE_PAGE))
+        notes = (info.get("notes") or "").strip()
+        if notes:
+            box.setDetailedText(notes[:2000])
+        go = box.addButton("去下载", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        box.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        box.raise_()
+        box.exec()
+        if box.clickedButton() is go:
+            webbrowser.open(info.get("url") or cfg.UPDATE_PAGE)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
