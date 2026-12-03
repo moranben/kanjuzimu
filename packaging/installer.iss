@@ -1,4 +1,4 @@
-; 看剧字幕 安装脚本（Inno Setup 6）
+﻿; 看剧字幕 安装脚本（Inno Setup 6）
 ; 编译：ISCC.exe installer.iss
 ;
 ; 目录规划（全部自包含在安装目录，卸载可清理干净）：
@@ -72,6 +72,96 @@ Type: dirifempty; Name: "{app}\models"
 Type: dirifempty; Name: "{app}\runtime"
 
 [Code]
+{ 安装位置的确定顺序：
+  1. 注册表里 Inno 记录的 AppId 键（正常情况）
+  2. 扫各固定磁盘根目录下的「看剧字幕」文件夹（应对卸载记录被清理工具删掉、
+     导致安装程序"失忆"、把新版本装到另一个盘的情况）
+  3. 都没有则用 DefaultDirName }
+
+var
+  ExistingDir: String;      { 探测到的旧安装目录，空表示没装过 }
+  DirTipShown: Boolean;     { 目录页提示只弹一次 }
+
+function HasProgram(Dir: String): Boolean;
+begin
+  { 认 KanJuZimu.exe 或卸载器任一存在，避免半删状态被漏判 }
+  Result := (Dir <> '') and
+            (FileExists(AddBackslash(Dir) + 'KanJuZimu.exe') or
+             FileExists(AddBackslash(Dir) + 'unins000.exe'));
+end;
+
+function FromRegistry(): String;
+var
+  S: String;
+begin
+  Result := '';
+  { InstallLocation 与 Inno Setup: App Path 都试，含全机与当前用户两种安装 }
+  if RegQueryStringValue(HKCU,
+       'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A7C4E2F1-9B3D-45A6-8E17-2C5F0B4D7A93}_is1',
+       'InstallLocation', S) and HasProgram(S) then
+    Result := S
+  else if RegQueryStringValue(HKLM,
+       'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A7C4E2F1-9B3D-45A6-8E17-2C5F0B4D7A93}_is1',
+       'InstallLocation', S) and HasProgram(S) then
+    Result := S
+  else if RegQueryStringValue(HKCU,
+       'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A7C4E2F1-9B3D-45A6-8E17-2C5F0B4D7A93}_is1',
+       'Inno Setup: App Path', S) and HasProgram(S) then
+    Result := S
+  else if RegQueryStringValue(HKLM,
+       'Software\Microsoft\Windows\CurrentVersion\Uninstall\{A7C4E2F1-9B3D-45A6-8E17-2C5F0B4D7A93}_is1',
+       'Inno Setup: App Path', S) and HasProgram(S) then
+    Result := S;
+end;
+
+function ScanForInstall(): String;
+var
+  I: Integer;
+  Dir: String;
+begin
+  Result := FromRegistry();
+  if Result <> '' then
+    Exit;
+
+  { 先看默认位置 }
+  Dir := ExpandConstant('{autopf}\看剧字幕');
+  if HasProgram(Dir) then
+  begin
+    Result := Dir;
+    Exit;
+  end;
+
+  { 再扫各磁盘根目录（FileExists 对不存在的盘直接返回 False，不必枚举盘符类型） }
+  for I := Ord('C') to Ord('Z') do
+  begin
+    Dir := Chr(I) + ':\看剧字幕';
+    if HasProgram(Dir) then
+    begin
+      Result := Dir;
+      Exit;
+    end;
+  end;
+end;
+
+procedure InitializeWizard();
+begin
+  ExistingDir := ScanForInstall();
+  if ExistingDir <> '' then
+    WizardForm.DirEdit.Text := ExistingDir;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpSelectDir) and (ExistingDir <> '') and (not DirTipShown) then
+  begin
+    DirTipShown := True;
+    MsgBox('检测到已安装的旧版本：' + #13#10 + ExistingDir + #13#10#13#10 +
+           '安装目录已自动指向该处，继续安装会覆盖旧版程序。' + #13#10 +
+           '已下载的翻译模型（ollama-models 目录）不在安装清单里，不会被删除。',
+           mbInformation, MB_OK);
+  end;
+end;
+
 { 安装目录所在磁盘至少需要 8GB 可用空间（程序+模型+CUDA库约 3.8GB，另需解压余量） }
 function HasEnoughSpace(Dir: String): Boolean;
 var
