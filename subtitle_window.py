@@ -328,6 +328,9 @@ class SubtitleWindow(QWidget):
         self._drag_pos = None
         # 上次关掉前调过的界面参数（透明度/句长/语言/设备），没有记录则用 config 默认值
         self._ui = settings.ui_state()
+        # 光恢复界面显示不够，必须写回全局配置，否则采集/识别仍用 config 默认值
+        cfg.MAX_SPEECH_MS = self._ui["max_speech_sec"] * 1000
+        cfg.MIN_SEGMENT_MS = self._ui["min_segment_sec"] * 1000
         self._lang = self._ui["lang"]
         self._device = self._ui["device"] or cfg.WHISPER_DEVICE
         self._audio_device = self._ui["audio_device"]
@@ -477,6 +480,32 @@ class SubtitleWindow(QWidget):
         len_lay.addWidget(self.length_spin)
         # 句长不再常驻顶栏，收进「设置」菜单（控件本身复用，回调不变）
 
+        # 最短段时长：静音判句也要凑够这么长才切，让 Whisper 看到更多上下文
+        self.min_segment_box = QWidget()
+        self.min_segment_box.setObjectName("lengthBox")
+        self.min_segment_box.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        min_lay = QHBoxLayout(self.min_segment_box)
+        min_lay.setContentsMargins(8, 2, 8, 2)
+        min_lay.setSpacing(4)
+        self.min_segment_caption = QLabel("最短段")
+        self.min_segment_caption.setObjectName("opacity")
+        self.min_segment_caption.setFixedWidth(42)
+        min_lay.addWidget(self.min_segment_caption)
+        self.min_segment_spin = QSpinBox()
+        self.min_segment_spin.setObjectName("length")
+        self.min_segment_spin.setRange(cfg.MIN_SEGMENT_SEC_MIN, cfg.MIN_SEGMENT_SEC_MAX)
+        self.min_segment_spin.setValue(self._ui["min_segment_sec"])
+        self.min_segment_spin.setSuffix(" 秒")
+        self.min_segment_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.min_segment_spin.setFixedWidth(56)
+        self.min_segment_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.min_segment_spin.setToolTip(
+            "静音判句也要凑够这么长才切句\n"
+            "调大：句子更完整、专名更准，但字幕出得更晚\n"
+            "超过「句长」时仍以句长为准")
+        self.min_segment_spin.valueChanged.connect(self._on_min_segment_changed)
+        min_lay.addWidget(self.min_segment_spin)
+
         # 翻看历史时才出现，显示当前位置和期间进来的新字幕条数。
         # 外层容器负责半透明底，标签只画文字——标签自己带背景时文字会发糊
         self.hist_box = QWidget()
@@ -526,6 +555,9 @@ class SubtitleWindow(QWidget):
         self.length_action = QWidgetAction(self.settings_menu)
         self.length_action.setDefaultWidget(self.length_box)
         self.settings_menu.addAction(self.length_action)
+        self.min_segment_action = QWidgetAction(self.settings_menu)
+        self.min_segment_action.setDefaultWidget(self.min_segment_box)
+        self.settings_menu.addAction(self.min_segment_action)
         self.model_action = QAction("模型设置…")
         self.model_action.triggered.connect(self._open_translate_settings)
         self.settings_menu.addAction(self.model_action)
@@ -679,6 +711,11 @@ class SubtitleWindow(QWidget):
         """
         cfg.MAX_SPEECH_MS = seconds * 1000
         self._queue_ui(max_speech_sec=seconds)
+
+    def _on_min_segment_changed(self, seconds: int):
+        """最短段时长写回全局配置，采集线程下一句就按新值切句。"""
+        cfg.MIN_SEGMENT_MS = seconds * 1000
+        self._queue_ui(min_segment_sec=seconds)
 
     def _queue_ui(self, **kwargs):
         """攒一批界面参数改动，600ms 没有新改动再落盘。"""

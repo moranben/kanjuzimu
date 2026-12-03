@@ -152,26 +152,35 @@ class AudioCapture:
             state["has_speech"] = True
             state["silence_ms"] = 0
             state["speech_ms"] += chunk_ms
+            # 记下最后一块有人声的位置；切句时丢掉它后面的纯静音，
+            # 否则 Whisper 会对着几秒空白幻觉出字幕
+            state["last_voiced"] = len(buf) - 1
         else:
+            # speech_ms 只统计真正有人声的时长；原来这里也累加会让
+            # speech_ms + silence_ms 把静音算两遍，句子被提前切开
             state["silence_ms"] += chunk_ms
-            if state["has_speech"]:
-                state["speech_ms"] += chunk_ms
 
+        segment_ms = state["speech_ms"] + state["silence_ms"]
         speech_ok = state["has_speech"] and state["speech_ms"] >= cfg.MIN_SPEECH_MS
         silence_enough = state["silence_ms"] >= cfg.SILENCE_MS
-        too_long = state["speech_ms"] + state["silence_ms"] >= cfg.MAX_SPEECH_MS
+        # 静音判句也要等凑够最短段时长；但到达句长上限时无条件切句
+        long_enough = segment_ms >= cfg.MIN_SEGMENT_MS
+        too_long = segment_ms >= cfg.MAX_SPEECH_MS
 
-        if speech_ok and (silence_enough or too_long):
-            segment = np.concatenate(buf)
+        if speech_ok and ((silence_enough and long_enough) or too_long):
+            last = state.get("last_voiced", -1)
+            segment = np.concatenate(buf[:last + 1]) if last >= 0 else np.concatenate(buf)
             self.segment_queue.put(segment)
             state["buf"] = []
             state["has_speech"] = False
             state["silence_ms"] = 0
             state["speech_ms"] = 0
+            state["last_voiced"] = -1
         elif not state["has_speech"] and state["silence_ms"] > 2000:
             # 长时间无语音，丢弃积压的纯静音，防止内存增长
             state["buf"] = []
             state["silence_ms"] = 0
+            state["last_voiced"] = -1
 
     def _run(self):
         """采集线程主循环。"""
@@ -200,6 +209,7 @@ class AudioCapture:
                     "has_speech": False,
                     "silence_ms": 0,
                     "speech_ms": 0,
+                    "last_voiced": -1,
                 }
 
                 with stream:

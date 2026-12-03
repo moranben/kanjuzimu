@@ -90,6 +90,7 @@ def default_settings() -> dict:
         # 界面参数：-1 / 0 / 空串 表示还没设置过，启动时回落到 config.py 默认值
         "ui_opacity": -1,
         "ui_max_speech_sec": 0,
+        "ui_min_segment_sec": 0,
         "ui_lang": "",
         "ui_device": "",
         # 声音来源：WASAPI 环回设备名（对应扬声器/耳机等输出设备），空表示跟随默认输出
@@ -102,6 +103,7 @@ def default_settings() -> dict:
 _UI_KEYS = {
     "opacity": "ui_opacity",
     "max_speech_sec": "ui_max_speech_sec",
+    "min_segment_sec": "ui_min_segment_sec",
     "lang": "ui_lang",
     "device": "ui_device",
     "audio_device": "ui_audio_device",
@@ -129,6 +131,13 @@ def ui_state() -> dict:
     if not cfg.MAX_SPEECH_SEC_MIN <= seconds <= cfg.MAX_SPEECH_SEC_MAX:
         seconds = int(round(cfg.MAX_SPEECH_MS / 1000))
 
+    try:
+        min_sec = int(data.get("ui_min_segment_sec", 0))
+    except (TypeError, ValueError):
+        min_sec = 0
+    if not cfg.MIN_SEGMENT_SEC_MIN <= min_sec <= cfg.MIN_SEGMENT_SEC_MAX:
+        min_sec = int(round(cfg.MIN_SEGMENT_MS / 1000))
+
     lang = (data.get("ui_lang") or "").strip()
     if lang not in cfg.LANG_MODELS:
         lang = cfg.SOURCE_LANG
@@ -136,6 +145,7 @@ def ui_state() -> dict:
     return {
         "opacity": opacity,
         "max_speech_sec": seconds,
+        "min_segment_sec": min_sec,
         "lang": lang,
         # 设备是否真的可用由 devices 检测结果决定，这里只管记住用户的选择
         "device": (data.get("ui_device") or "").strip(),

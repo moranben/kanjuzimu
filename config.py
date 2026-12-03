@@ -34,6 +34,13 @@ MAX_SPEECH_MS = 10000
 MAX_SPEECH_SEC_MIN = 2
 MAX_SPEECH_SEC_MAX = 60
 
+# 一句话最短时长（毫秒）：即使检测到静音，也要凑够这么长才切句。
+# 目的是让 Whisper 看到更完整的上下文，减少专有名词幻觉；
+# 超过 MAX_SPEECH_MS 时仍按上限强制切句。界面可调。
+MIN_SEGMENT_MS = 5000
+MIN_SEGMENT_SEC_MIN = 2
+MIN_SEGMENT_SEC_MAX = 30
+
 # ---------- 语言切换 ----------
 # 启动时的初始语言："en" 英译中 / "ja" 日译中
 SOURCE_LANG = "en"
@@ -109,7 +116,7 @@ HISTORY_SCROLL_STEP = 48
 
 # ---------- 版本与更新 ----------
 # 改版本号时这三处要一致：这里、packaging/version_info.txt、packaging/installer.iss
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 GITHUB_REPO = "moranben/kanjuzimu"
 # 查最新发布；GitHub 匿名接口每小时限 60 次，只在启动时查一次
 UPDATE_API = "https://api.github.com/repos/{}/releases/latest".format(GITHUB_REPO)
