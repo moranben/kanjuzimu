@@ -81,7 +81,8 @@ def pipeline(segment_queue: queue.Queue, window: SubtitleWindow):
     transcriber = None
 
     try:
-        transcriber = Transcriber(lang, device)
+        # 术语表原文侧同时作为 Whisper 热词，先于模型加载准备好
+        transcriber = Transcriber(lang, device, terms=settings.load().get("terms"))
     except Exception as exc:
         print("[流水线] 语音模型加载失败: {}".format(exc))
         window.show_status("语音模型加载失败：{}".format(exc))
@@ -161,7 +162,10 @@ def pipeline(segment_queue: queue.Queue, window: SubtitleWindow):
             if kind == "TRANSLATE":
                 window.show_status("正在应用新的翻译引擎...")
                 try:
-                    config_data = settings.resolved(settings.load())
+                    saved = settings.load()
+                    config_data = settings.resolved(saved)
+                    # 术语表可能变了：热词热更新，不必重载 Whisper 模型
+                    transcriber.set_terms(saved.get("terms"))
                     if not config_data["is_local"]:
                         # 云端也要有本地兜底，确保回落时不用再等模型冷启动
                         ollama_launcher.ensure_ready(log=print)
@@ -182,6 +186,7 @@ def pipeline(segment_queue: queue.Queue, window: SubtitleWindow):
                 transcriber = Transcriber(
                     value if kind == "LANG" else lang,
                     value if kind == "DEVICE" else device,
+                    terms=settings.load().get("terms"),
                 )
                 if kind == "LANG":
                     lang = value

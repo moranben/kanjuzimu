@@ -51,6 +51,16 @@ LANG_MODEL_SIZES = {
 # 源码运行时允许在模型缺失时联网下载；安装版一律只用随包的本地模型
 ALLOW_MODEL_DOWNLOAD = not paths.is_frozen()
 
+# ---------- 识别纠错（幻觉抑制）----------
+# 术语表的原文侧会作为 Whisper hotwords 传入，提升 Zheng Qinwen / Elena Rybakina
+# 这类专有名词的识别率；最多取前 50 条，避免提示词过长反而干扰模型
+ASR_HOTWORD_LIMIT = 50
+# 幻觉抑制需要词级时间戳；开启后 CPU 解码会略慢，但能跳过静音段里的凭空字幕
+ASR_WORD_TIMESTAMPS = True
+ASR_HALLUCINATION_SILENCE_THRESHOLD = 1.0
+# 低于该对数概率的整段直接丢弃（默认 -1.0，收紧一点过滤最不可信的句子）
+ASR_LOG_PROB_THRESHOLD = -0.9
+
 # ---------- 转录 ----------
 # 本机为 Intel 核显、无 N 卡，使用 cpu；有 N 卡时可改回 cuda
 WHISPER_DEVICE = "cpu"
@@ -99,7 +109,7 @@ HISTORY_SCROLL_STEP = 48
 
 # ---------- 版本与更新 ----------
 # 改版本号时这三处要一致：这里、packaging/version_info.txt、packaging/installer.iss
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 GITHUB_REPO = "moranben/kanjuzimu"
 # 查最新发布；GitHub 匿名接口每小时限 60 次，只在启动时查一次
 UPDATE_API = "https://api.github.com/repos/{}/releases/latest".format(GITHUB_REPO)

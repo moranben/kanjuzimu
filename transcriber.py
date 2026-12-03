@@ -22,9 +22,10 @@ import paths
 class Transcriber:
     """源语言语音转录器。"""
 
-    def __init__(self, lang=None, device=None):
+    def __init__(self, lang=None, device=None, terms=None):
         # 不传参时沿用 config 的初始值；界面切换时由工作线程传入
         lang = lang or cfg.SOURCE_LANG
+        self.hotwords = self._build_hotwords(terms)
         device = device or cfg.WHISPER_DEVICE
         folder = cfg.LANG_MODELS.get(lang)
         if not folder:
@@ -46,6 +47,24 @@ class Transcriber:
         print("[转录] 模型 {} 已加载（{}，{}，{}）".format(
             folder, lang, device,
             "随包本地目录" if offline else "HuggingFace 缓存"))
+
+    @staticmethod
+    def _build_hotwords(terms) -> str:
+        """把术语表的原文侧拼成 Whisper 热词；术语表改动时可热更新，不必重载模型。"""
+        if not isinstance(terms, dict):
+            return ""
+        words = []
+        for key in terms:
+            word = str(key).strip()
+            if word and word not in words:
+                words.append(word)
+            if len(words) >= cfg.ASR_HOTWORD_LIMIT:
+                break
+        return ", ".join(words)
+
+    def set_terms(self, terms) -> None:
+        """用户改了术语表后热更新热词，避免重新加载 Whisper 模型。"""
+        self.hotwords = self._build_hotwords(terms)
 
     @staticmethod
     def _resolve_model(folder: str, size: str):
@@ -72,8 +91,15 @@ class Transcriber:
             language=self.language,
             task="transcribe",
             beam_size=5,
+            # 我们已有 Silero VAD 做切句，不再叠加 Whisper 自带 VAD
             vad_filter=False,
+            # 段间不继承前文：此前实测会让模型误判成「延续模式」照抄上一句。
+            # 专名问题改由热词解决，不改这个开关。
             condition_on_previous_text=False,
+            hotwords=self.hotwords or None,
+            word_timestamps=cfg.ASR_WORD_TIMESTAMPS,
+            hallucination_silence_threshold=cfg.ASR_HALLUCINATION_SILENCE_THRESHOLD,
+            log_prob_threshold=cfg.ASR_LOG_PROB_THRESHOLD,
         )
         text = " ".join(seg.text.strip() for seg in segments)
         return text.strip()
