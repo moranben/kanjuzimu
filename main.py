@@ -212,6 +212,8 @@ def pipeline(segment_queue: queue.Queue, window: SubtitleWindow):
         window.show_status("收到音频，正在识别" + src_name + "...")
         print("[流程] 收到音频片段，开始识别")
 
+        source_text = ""
+        subtitle_key = None
         try:
             source_text = transcriber.transcribe(audio)
             asr_time = time.perf_counter() - started
@@ -224,11 +226,18 @@ def pipeline(segment_queue: queue.Queue, window: SubtitleWindow):
 
             if translate_on:
                 window.show_status("识别完成 {:.2f}秒，正在翻译成中文...".format(asr_time))
-                chinese = translator.translate(source_text, lang)
+                # 先放一条带省略号的草稿，译文逐字填进同一条；key 相同不做新增
+                subtitle_key = object()
+                window.show_subtitle(source_text, "…", subtitle_key)
+
+                def on_chunk(part):
+                    window.show_subtitle(source_text, part or "…", subtitle_key)
+
+                chinese = translator.translate_stream(source_text, lang, on_chunk)
                 total_time = time.perf_counter() - started
                 trans_time = total_time - asr_time
 
-                window.show_subtitle(source_text, chinese)
+                window.show_subtitle(source_text, chinese, subtitle_key)
                 window.show_status(
                     "完成 · 识别 {:.2f}秒 + 翻译 {:.2f}秒 = 共 {:.2f}秒".format(
                         asr_time, trans_time, total_time)
@@ -240,6 +249,9 @@ def pipeline(segment_queue: queue.Queue, window: SubtitleWindow):
                 window.show_status("仅识别完成 {:.2f}秒".format(asr_time))
                 print("[字幕] {} | （未翻译）".format(source_text))
         except Exception as exc:
+            if subtitle_key is not None:
+                # 别把半句草稿留在字幕上，明确标出这句翻译失败
+                window.show_subtitle(source_text, "（翻译失败）", subtitle_key)
             window.show_status("处理失败，详见日志")
             print("[流水线] 处理片段失败: {}".format(exc))
 

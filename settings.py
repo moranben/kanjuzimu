@@ -92,6 +92,8 @@ def default_settings() -> dict:
         "ui_max_speech_sec": 0,
         "ui_lang": "",
         "ui_device": "",
+        # 术语表：{原文: 固定译文}，翻译时作为硬性约束注入提示词
+        "terms": {},
     }
 
 

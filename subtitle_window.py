@@ -283,7 +283,7 @@ class HistoryView(QWidget):
 
 class SubtitleBridge(QObject):
     """跨线程信号：工作线程发射，主线程更新界面。"""
-    subtitle = pyqtSignal(str, str)
+    subtitle = pyqtSignal(str, str, object)
     status = pyqtSignal(str)
     lang_changed = pyqtSignal(str)
     device_changed = pyqtSignal(str)
@@ -324,6 +324,8 @@ class SubtitleWindow(QWidget):
         self._gpu_info = ""
         # 字幕历史：[(原文, 译文), ...]，_pending 记录回看期间又来了几条新字幕
         self._history = []
+        # 与 _history 一一对应的条目标识；流式译文靠它替换同一条的草稿
+        self._keys = []
         self._pending = 0
         # 状态行原文：发现新版本时要在它后面追加提示，不能把原状态丢了
         self._status_text = "就绪，等待音频..."
@@ -520,9 +522,12 @@ class SubtitleWindow(QWidget):
         super().closeEvent(event)
         QApplication.quit()
 
-    def show_subtitle(self, english: str, chinese: str):
-        """供工作线程调用，线程安全地更新字幕。"""
-        self.bridge.subtitle.emit(english, chinese)
+    def show_subtitle(self, english: str, chinese: str, key=None):
+        """供工作线程调用，线程安全地更新字幕。
+
+        key 相同的多次调用会替换同一条字幕，用于流式译文逐字成稿。
+        """
+        self.bridge.subtitle.emit(english, chinese, key)
 
     def show_status(self, text: str):
         """供工作线程调用，更新当前处理状态。"""
@@ -662,22 +667,36 @@ class SubtitleWindow(QWidget):
         painter.drawRoundedRect(rect, 8, 8)
         painter.end()
 
-    def _set_text(self, english: str, chinese: str):
-        """收到新字幕：追加到列表底部。
+    def _set_text(self, english: str, chinese: str, key=None):
+        """收到新字幕：追加一条；key 相同则替换同一条的译文。
 
-        正在往回翻时不打断，只累加待看条数，滚回底部才恢复跟随。
+        流式译文会每 50ms 来一次，替换时不能当成新字幕——否则回看期间会
+        疯狂累加"有 N 条新"，视图也跟着跳。
         """
-        self._history.append((english, chinese))
+        idx = -1
+        if key is not None:
+            for i, saved_key in enumerate(self._keys):
+                if saved_key == key:
+                    idx = i
+                    break
+        is_new = idx < 0
+
+        if is_new:
+            self._history.append((english, chinese))
+            self._keys.append(key)
+        else:
+            self._history[idx] = (english, chinese)
         if len(self._history) > cfg.HISTORY_LIMIT:
             self._history = self._history[-cfg.HISTORY_LIMIT:]
+            self._keys = self._keys[-cfg.HISTORY_LIMIT:]
 
         following = self.history_view.following()
         self.setFixedWidth(cfg.WINDOW_WIDTH)
         self.history_view.set_entries(self._history)
-        if following:
-            self._pending = 0
-        else:
+        if is_new and not following:
             self._pending += 1
+        elif following:
+            self._pending = 0
         self._fit_height()
         self.update()
         self._update_hist_label()

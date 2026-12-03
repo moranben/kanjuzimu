@@ -9,7 +9,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QComboBox,
     QLineEdit, QPushButton, QCheckBox, QDialogButtonBox, QMessageBox,
-    QApplication, QWidget,
+    QApplication, QWidget, QPlainTextEdit,
 )
 
 import settings
@@ -20,11 +20,12 @@ import ollama_launcher
 DIALOG_QSS = """
 QDialog { background: #1b1d21; }
 QLabel { color: #cfd8e3; font-size: 12px; }
-QLineEdit, QComboBox {
+QLineEdit, QComboBox, QPlainTextEdit {
     background: #24272c; color: #e2e8f0; border: 1px solid #3a3f47;
     border-radius: 5px; padding: 4px 6px; font-size: 12px;
 }
 QLineEdit:disabled, QComboBox:disabled { color: #6b7480; background: #1f2226; }
+QPlainTextEdit:focus { border-color: #5a6b80; }
 QLineEdit:focus, QComboBox:focus { border-color: #5a6b80; }
 QComboBox QAbstractItemView {
     background: #24272c; color: #e2e8f0; selection-background-color: #38414b;
@@ -125,6 +126,15 @@ class TranslateSettingsDialog(QDialog):
         self.key_hint.setWordWrap(True)
         outer.addWidget(self.key_hint)
 
+        # 术语表：人名、剧名等按固定译法输出，避免每个模型各翻各的
+        terms_tip = QLabel("术语表（每行一条：原文 = 固定译法，例如 Sherlock = 福尔摩斯）")
+        terms_tip.setObjectName("hint")
+        outer.addWidget(terms_tip)
+        self.terms_edit = QPlainTextEdit()
+        self.terms_edit.setPlaceholderText("留空表示不启用；只对完全匹配的词生效")
+        self.terms_edit.setFixedHeight(66)
+        outer.addWidget(self.terms_edit)
+
         self.fallback_box = QCheckBox("云端不可用时自动改用本地模型翻译")
         self.fallback_box.setChecked(True)
         outer.addWidget(self.fallback_box)
@@ -161,6 +171,10 @@ class TranslateSettingsDialog(QDialog):
         self.fallback_box.setChecked(bool(self._saved.get("fallback_local", True)))
         self._reload_local_models(resolved["local_model"])
         self._refresh_key_hint()
+        terms = self._saved.get("terms")
+        if isinstance(terms, dict):
+            self.terms_edit.setPlainText("\n".join(
+                "{} = {}".format(k, v) for k, v in terms.items() if k and v))
         self._on_provider_changed()
 
     def _refresh_key_hint(self):
@@ -267,6 +281,16 @@ class TranslateSettingsDialog(QDialog):
         typed = self.key_edit.text().strip()
         if typed:
             data["api_key_enc"] = settings.encrypt_key(typed)
+        terms = {}
+        for line in self.terms_edit.toPlainText().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            source, target = line.split("=", 1)
+            source, target = source.strip(), target.strip()
+            if source and target:
+                terms[source] = target
+        data["terms"] = terms
         return data
 
     def _on_refresh_models(self):
