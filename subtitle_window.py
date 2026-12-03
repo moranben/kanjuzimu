@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """置顶双语字幕悬浮窗：英文在上，中文在下，可拖动、可关闭。"""
 
-from PyQt6.QtCore import Qt, pyqtSignal, QObject, QPointF, QEvent, QRectF, QTimer
+from PyQt6.QtCore import Qt, pyqtSignal, QObject, QPointF, QEvent, QRectF, QTimer, QPoint
 from PyQt6.QtGui import (
-    QFont, QPainter, QColor, QPen, QBrush, QPainterPath, QTextLayout, QTextOption,
+    QFont, QPainter, QColor, QPen, QBrush, QPainterPath, QTextLayout, QTextOption, QAction,
 )
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QPushButton, QHBoxLayout, QLayout, QSlider,
     QMessageBox, QSpinBox, QAbstractSpinBox, QDialog, QApplication,
+    QMenu, QWidgetAction,
 )
 import webbrowser
 
@@ -374,6 +375,14 @@ class SubtitleWindow(QWidget):
             "QPushButton#engine { color: #cfd8e3; background: #2a2f36; border: 1px solid #3a3a3a; "
             "border-radius: 5px; font-size: 12px; padding: 1px 9px; }"
             "QPushButton#engine:hover { background: #38414b; }"
+            "QPushButton#settings { color: #cfd8e3; background: #2a2f36; border: 1px solid #3a3a3a; "
+            "border-radius: 5px; font-size: 12px; padding: 1px 9px; }"
+            "QPushButton#settings:hover { background: #38414b; }"
+            "QMenu { background: #24272c; color: #e2e8f0; border: 1px solid #3a3f47; "
+            "border-radius: 6px; padding: 4px; }"
+            "QMenu::item { padding: 6px 12px; border-radius: 4px; }"
+            "QMenu::item:selected { background: #38414b; }"
+            "QMenu::separator { height: 1px; background: #3a3f47; margin: 4px 2px; }"
             "QWidget#opacityBox { background: rgba(0, 0, 0, 135); border-radius: 9px; }"
             "QWidget#lengthBox { background: rgba(0, 0, 0, 135); border-radius: 9px; }"
             "QSpinBox#length { color: #e2e8f0; background: transparent; border: none; "
@@ -460,7 +469,7 @@ class SubtitleWindow(QWidget):
             "调大：句子更完整，但字幕出现更晚")
         self.length_spin.valueChanged.connect(self._on_length_changed)
         len_lay.addWidget(self.length_spin)
-        top.addWidget(self.length_box)
+        # 句长不再常驻顶栏，收进「设置」菜单（控件本身复用，回调不变）
 
         # 翻看历史时才出现，显示当前位置和期间进来的新字幕条数。
         # 外层容器负责半透明底，标签只画文字——标签自己带背景时文字会发糊
@@ -480,7 +489,7 @@ class SubtitleWindow(QWidget):
         self.engine_btn.setObjectName("engine")
         self.engine_btn.setToolTip("配置翻译引擎：本地模型 / 云端服务商")
         self.engine_btn.clicked.connect(self._open_translate_settings)
-        top.addWidget(self.engine_btn)
+        # 模型选择同样收进设置菜单，顶栏不再常驻
         self.device_btn = QPushButton("处理器")
         self.device_btn.setObjectName("device")
         self.device_btn.setToolTip("点击切换计算设备：处理器 / 显卡")
@@ -496,7 +505,30 @@ class SubtitleWindow(QWidget):
         self.update_btn.setObjectName("update")
         self.update_btn.setToolTip("检查 GitHub 上是否有新版本")
         self.update_btn.clicked.connect(self._on_update_clicked)
-        top.addWidget(self.update_btn)
+        # 检查更新收进设置菜单
+
+        # 三项设置共用一个入口；菜单里放句长控件、模型设置与检查更新
+        self.settings_menu = QMenu(self)
+        self.settings_menu.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.engine_menu_label = QAction("模型：本地")
+        self.engine_menu_label.setEnabled(False)
+        self.settings_menu.addAction(self.engine_menu_label)
+        self.settings_menu.addSeparator()
+        self.length_action = QWidgetAction(self.settings_menu)
+        self.length_action.setDefaultWidget(self.length_box)
+        self.settings_menu.addAction(self.length_action)
+        self.model_action = QAction("模型设置…")
+        self.model_action.triggered.connect(self._open_translate_settings)
+        self.settings_menu.addAction(self.model_action)
+        self.update_action = QAction("检查更新")
+        self.update_action.triggered.connect(self._on_update_clicked)
+        self.settings_menu.addAction(self.update_action)
+        self.settings_btn = QPushButton("设置")
+        self.settings_btn.setObjectName("settings")
+        self.settings_btn.setToolTip("句长 / 模型选择 / 检查更新")
+        self.settings_btn.clicked.connect(self._open_settings_menu)
+        top.addWidget(self.settings_btn)
+
         self.close_btn = QPushButton("×")
         self.close_btn.setObjectName("close")
         self.close_btn.setFixedSize(20, 20)
@@ -578,8 +610,10 @@ class SubtitleWindow(QWidget):
             self.bridge.engine_changed.emit()
 
     def set_engine_label(self, text: str):
-        """按钮上显示当前引擎的简短标识。"""
-        self.engine_btn.setText(text or "本地")
+        """更新菜单里的引擎标识，让人一眼看到当前用的是本地还是云端。"""
+        label = text or "本地"
+        self.engine_btn.setText(label)
+        self.engine_menu_label.setText("模型：" + label)
 
     def set_language(self, lang: str):
         """更新按钮显示的语言标记。"""
@@ -769,7 +803,7 @@ class SubtitleWindow(QWidget):
 
         parts = [
             max(self.opacity_box.sizeHint().height(),
-                self.length_box.sizeHint().height(),
+                self.settings_btn.sizeHint().height(),
                 self.hist_box.sizeHint().height()),
             view_h,
             status_h,
@@ -832,16 +866,25 @@ class SubtitleWindow(QWidget):
         if box.clickedButton() is go:
             webbrowser.open(info.get("url") or cfg.UPDATE_PAGE)
 
+    def _open_settings_menu(self):
+        """在设置按钮下方弹出菜单；置顶窗口需要菜单也置顶才不会被盖住。"""
+        pos = self.settings_btn.mapToGlobal(QPoint(0, self.settings_btn.height()))
+        self.settings_menu.exec(pos)
+
     def _on_update_clicked(self):
-        """主动检查更新：按钮暂时置灰，结果回来后恢复。"""
+        """主动检查更新：菜单项与按钮同时置灰，结果回来后恢复。"""
         self.update_btn.setEnabled(False)
         self.update_btn.setText("检查中")
+        self.update_action.setEnabled(False)
+        self.update_action.setText("检查中…")
         self.bridge.update_requested.emit()
 
     def _on_update_checked(self, payload):
         """手动检查的结果：有更新弹详情，没更新说明，失败说明原因。"""
         self.update_btn.setEnabled(True)
         self.update_btn.setText("更新")
+        self.update_action.setEnabled(True)
+        self.update_action.setText("检查更新")
         info = payload.get("info")
         error = payload.get("error", "")
         if info:
