@@ -45,10 +45,12 @@ class SileroGate:
 class AudioCapture:
     """WASAPI 环回采集器。"""
 
-    def __init__(self, segment_queue: queue.Queue):
+    def __init__(self, segment_queue: queue.Queue, device_name: str = ""):
         self.segment_queue = segment_queue
         self._stop_event = threading.Event()
         self._thread = None
+        # 用户选中的环回设备名（对应某个输出设备）；空串表示跟随系统默认输出
+        self._device_name = (device_name or "").strip()
         self.device_name = ""
         self._gate = None
         self._last_voiced = False
@@ -91,8 +93,19 @@ class AudioCapture:
         return found
 
     @staticmethod
-    def _find_default_loopback(pa):
-        """找到默认扬声器对应的环回设备。"""
+    def _find_loopback(pa, name: str = ""):
+        """按名字找用户选中的环回设备；没指定或找不到时用默认输出设备。"""
+        if name:
+            loopbacks = list(pa.get_loopback_device_info_generator())
+            for item in loopbacks:
+                if item["name"] == name:
+                    return item
+            # 驱动偶尔会在名字后面加/改后缀，做一次宽松匹配
+            for item in loopbacks:
+                if name in item["name"] or item["name"] in name:
+                    return item
+            print("[采集] 已保存的声音来源「{}」不可用，改用默认输出设备".format(name))
+
         wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
         default_output = pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
 
@@ -165,7 +178,7 @@ class AudioCapture:
         self._gate = self._build_gate()
         try:
             with pyaudio.PyAudio() as pa:
-                device = self._find_default_loopback(pa)
+                device = self._find_loopback(pa, self._device_name)
                 self.device_name = device["name"]
                 rate = int(device["defaultSampleRate"])
                 channels = device["maxInputChannels"]
@@ -227,6 +240,20 @@ class AudioCapture:
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=3)
+
+    def switch_device(self, name: str) -> str:
+        """切换声音来源：停掉旧音频流，按新设备重开。返回实际用上的设备名。"""
+        self._device_name = (name or "").strip()
+        self.stop()
+        self.device_name = ""
+        self.start()
+        # 等采集线程把真正打开的设备名写回来；名字不匹配时会回落到默认设备
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            if self.device_name:
+                break
+            time.sleep(0.05)
+        return self.device_name or self._device_name or "默认输出设备"
 
 
 if __name__ == "__main__":

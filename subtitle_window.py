@@ -3,7 +3,8 @@
 
 from PyQt6.QtCore import Qt, pyqtSignal, QObject, QPointF, QEvent, QRectF, QTimer, QPoint
 from PyQt6.QtGui import (
-    QFont, QPainter, QColor, QPen, QBrush, QPainterPath, QTextLayout, QTextOption, QAction,
+    QFont, QPainter, QColor, QPen, QBrush, QPainterPath, QTextLayout, QTextOption,
+    QAction, QActionGroup,
 )
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QPushButton, QHBoxLayout, QLayout, QSlider,
@@ -299,6 +300,9 @@ class SubtitleBridge(QObject):
     # 用户主动点「更新」按钮：请求检查 / 拿回结果（含失败原因）
     update_requested = pyqtSignal()
     update_checked = pyqtSignal(object)
+    # 声音来源（扬声器/耳机等环回设备）切换
+    audio_device_changed = pyqtSignal(str)
+    audio_device_ready = pyqtSignal(str)
 
 LANG_LABELS = {"en": "英", "ja": "日"}
 # 计算设备的显示名（内部代码仍是 cpu / cuda，只影响界面文字）
@@ -320,11 +324,13 @@ class SubtitleWindow(QWidget):
         self.bridge.engine_label.connect(self.set_engine_label)
         self.bridge.update_ready.connect(self.set_update_info)
         self.bridge.update_checked.connect(self._on_update_checked)
+        self.bridge.audio_device_ready.connect(self.set_audio_device)
         self._drag_pos = None
         # 上次关掉前调过的界面参数（透明度/句长/语言/设备），没有记录则用 config 默认值
         self._ui = settings.ui_state()
         self._lang = self._ui["lang"]
         self._device = self._ui["device"] or cfg.WHISPER_DEVICE
+        self._audio_device = self._ui["audio_device"]
         self._available_devices = [("cpu", "处理器")]
         self._gpu_info = ""
         # 字幕历史：[(原文, 译文), ...]，_pending 记录回看期间又来了几条新字幕
@@ -514,6 +520,9 @@ class SubtitleWindow(QWidget):
         self.engine_menu_label.setEnabled(False)
         self.settings_menu.addAction(self.engine_menu_label)
         self.settings_menu.addSeparator()
+        # 声音来源：每次展开时重新枚举，耳机插拔后不用重启程序就能看到
+        self.audio_menu = self.settings_menu.addMenu("声音来源")
+        self.audio_menu.aboutToShow.connect(self._refresh_audio_menu)
         self.length_action = QWidgetAction(self.settings_menu)
         self.length_action.setDefaultWidget(self.length_box)
         self.settings_menu.addAction(self.length_action)
@@ -870,6 +879,61 @@ class SubtitleWindow(QWidget):
         """在设置按钮下方弹出菜单；置顶窗口需要菜单也置顶才不会被盖住。"""
         pos = self.settings_btn.mapToGlobal(QPoint(0, self.settings_btn.height()))
         self.settings_menu.exec(pos)
+
+    def _refresh_audio_menu(self):
+        """展开子菜单时重新枚举环回设备，耳机插拔后也能看到。"""
+        from audio_capture import AudioCapture
+
+        self.audio_menu.clear()
+        group = QActionGroup(self.audio_menu)
+        group.setExclusive(True)
+        try:
+            devices = AudioCapture.list_loopback_devices()
+        except Exception as exc:
+            devices = []
+            print("[声音来源] 枚举设备失败: {}".format(exc))
+        if not devices:
+            item = QAction("（未检测到环回设备）", self.audio_menu)
+            item.setEnabled(False)
+            self.audio_menu.addAction(item)
+            return
+
+        # 第一项对应空设备名：始终跟随系统当前默认输出设备
+        default_item = QAction("跟随系统默认", self.audio_menu)
+        default_item.setCheckable(True)
+        default_item.setChecked(not self._audio_device)
+        default_item.triggered.connect(
+            lambda _checked=False: self._on_audio_device_picked(""))
+        group.addAction(default_item)
+        self.audio_menu.addAction(default_item)
+        self.audio_menu.addSeparator()
+
+        for info in devices:
+            name = info["name"]
+            item = QAction(name, self.audio_menu)
+            item.setCheckable(True)
+            item.setChecked(name == self._audio_device)
+            item.triggered.connect(
+                lambda _checked=False, dev=name: self._on_audio_device_picked(dev))
+            group.addAction(item)
+            self.audio_menu.addAction(item)
+
+    def _on_audio_device_picked(self, name: str):
+        """选中输出设备：记住选择，交给工作线程重开音频流。"""
+        if name == self._audio_device:
+            return
+        self._audio_device = name
+        self._queue_ui(audio_device=name)
+        self.show_status("正在切换声音来源：{}…".format(name or "系统默认输出设备"))
+        self.bridge.audio_device_changed.emit(name)
+
+    def set_audio_device(self, name: str):
+        """切换完成后回写实际打开的设备名（名字不匹配时会是默认设备）。"""
+        if not name:
+            return
+        self._audio_device = name
+        self.show_status("声音来源：" + name)
+        print("[声音来源] 已切换为 {}".format(name))
 
     def _on_update_clicked(self):
         """主动检查更新：菜单项与按钮同时置灰，结果回来后恢复。"""

@@ -92,6 +92,8 @@ def default_settings() -> dict:
         "ui_max_speech_sec": 0,
         "ui_lang": "",
         "ui_device": "",
+        # 声音来源：WASAPI 环回设备名（对应扬声器/耳机等输出设备），空表示跟随默认输出
+        "ui_audio_device": "",
         # 术语表：{原文: 固定译文}，翻译时作为硬性约束注入提示词
         "terms": {},
     }
@@ -102,6 +104,7 @@ _UI_KEYS = {
     "max_speech_sec": "ui_max_speech_sec",
     "lang": "ui_lang",
     "device": "ui_device",
+    "audio_device": "ui_audio_device",
 }
 
 
@@ -136,6 +139,7 @@ def ui_state() -> dict:
         "lang": lang,
         # 设备是否真的可用由 devices 检测结果决定，这里只管记住用户的选择
         "device": (data.get("ui_device") or "").strip(),
+        "audio_device": (data.get("ui_audio_device") or "").strip(),
     }
 
 

@@ -209,7 +209,7 @@ Inno Setup 6 需另行安装（https://jrsoftware.org/isdl.php），用户级安
 python packaging/build.py
 ```
 
-产物在 `build\installer\KanJuZimu-Setup-1.1.0.exe`，约 1.9 GB，安装后占用约 3 GB。
+产物在 `build\installer\KanJuZimu-Setup-1.2.0.exe`，约 1.9 GB，安装后占用约 3 GB。
 
 构建分为四步，也可单独执行：
 

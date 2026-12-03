@@ -333,9 +333,27 @@ def main():
     window.bridge.update_requested.connect(on_update_requested)
     threading.Thread(target=check_update, daemon=True, name="update-check").start()
 
+    def on_audio_device_changed(name):
+        """切换声音来源：放到后台线程重开音频流，避免界面卡住几秒。"""
+        if capture is None:
+            window.show_status("音频采集未启动，无法切换声音来源")
+            return
+
+        def work():
+            try:
+                actual = capture.switch_device(name)
+                window.bridge.audio_device_ready.emit(actual)
+            except Exception as exc:
+                print("[声音来源] 切换失败: {}".format(exc))
+                window.show_status("声音来源切换失败，详见日志")
+
+        threading.Thread(target=work, daemon=True, name="audio-device-switch").start()
+
+    window.bridge.audio_device_changed.connect(on_audio_device_changed)
+
     capture = None
     try:
-        capture = AudioCapture(segment_queue)
+        capture = AudioCapture(segment_queue, ui["audio_device"])
         capture.start()
     except Exception as exc:
         print("[音频] 捕获启动失败: {}".format(exc))
