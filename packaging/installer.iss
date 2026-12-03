@@ -11,7 +11,7 @@
 ; 缺引擎弹窗引导去官网装，缺模型自动下载。
 
 #define MyAppName "看剧字幕"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppExeName "KanJuZimu.exe"
 #define MyAppId "{{A7C4E2F1-9B3D-45A6-8E17-2C5F0B4D7A93}}"
 

@@ -8,6 +8,7 @@
 """
 
 import os
+import re
 import subprocess
 import sys
 
@@ -34,7 +35,39 @@ def find_iscc():
     return None
 
 
+def check_versions():
+    """构建前三处版本号必须一致，防止改了代码却忘了升版本。
+
+    version_info.txt 用四段式（1.1.0.0），比较时去掉末尾的 .0。
+    """
+    sources = (
+        ("config.py", os.path.join(PROJ, "config.py"), r'^APP_VERSION\s*=\s*"([^"]+)"'),
+        ("installer.iss", os.path.join(HERE, "installer.iss"),
+         r'#define MyAppVersion\s+"([^"]+)"'),
+        ("version_info.txt", os.path.join(HERE, "version_info.txt"),
+         r"StringStruct\('FileVersion', '([^']+)'\)"),
+    )
+    found = {}
+    for name, path, pattern in sources:
+        with open(path, "r", encoding="utf-8-sig") as fp:
+            match = re.search(pattern, fp.read(), re.MULTILINE)
+        found[name] = match.group(1) if match else ""
+    version = found["version_info.txt"]
+    if version.count(".") == 3 and version.endswith(".0"):
+        version = version.rsplit(".", 1)[0]
+        found["version_info.txt"] = version
+
+    if not all(found.values()) or len(set(found.values())) != 1:
+        print("[错误] 版本号不一致：{}".format(found))
+        print("请同时更新 config.py、packaging/installer.iss、packaging/version_info.txt")
+        return False
+    print("版本号一致：{}".format(version))
+    return True
+
+
 def main():
+    if not check_versions():
+        return 1
     skip_cuda = "--skip-cuda" in sys.argv
     python = sys.executable
 
