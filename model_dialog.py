@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
 )
 
 import config as cfg
+import model_cache
 import ollama_catalog
 import ollama_launcher
 
@@ -71,11 +72,21 @@ class ModelManagerDialog(QDialog):
         self._library = []
         self._tags = []
         self._busy = False
-        # 模型名 -> 默认版本体积文本；首页没有体积，只能逐个详情页抓
-        self._sizes = {}
+        # 模型名 -> 默认版本体积文本；首页没有体积，只能逐个详情页抓。
+        # 先用上次落盘的缓存铺满，界面立刻有体积可看，再在后台按需刷新。
+        self._sizes = model_cache.load()
+        self._cached_count = len(self._sizes)
+        self._cache_stamp = model_cache.load_updated()
+        # 本次会话已向官方确认过的模型，缓存里带来的旧值仍需重新抓一次
+        self._fresh = set()
         self._size_pending = set()
         self._size_queue = []
         self._size_running = False
+        # 体积攒一下再统一落盘，避免每抓到一条就写一次文件
+        self._sizes_dirty = False
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.timeout.connect(self._flush_sizes)
         # 滚动结束后再补抓体积，单次定时器避免拖动时反复触发
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setSingleShot(True)
@@ -215,8 +226,33 @@ class ModelManagerDialog(QDialog):
 
     def _on_library_ready(self, names, note):
         self._library = names
+        self._prune_sizes(note)
         self._apply_filter()
-        self.status.setText(note)
+        if self._cached_count:
+            # 缓存时间只留「月-日 时:分」，完整年份占地方又没信息量
+            stamp = self._cache_stamp[5:16] if self._cache_stamp else ""
+            extra = "（更新于 {}）".format(stamp) if stamp else ""
+            self.status.setText("{}　·　体积先用上次缓存的 {} 条{}，正在后台更新".format(
+                note, self._cached_count, extra))
+        else:
+            self.status.setText(note)
+
+    def _prune_sizes(self, note):
+        """在线清单成功时丢掉已下架模型的体积，避免缓存只增不减。
+
+        离线兜底清单只有十几个模型，那种情况下清理会把缓存误删，
+        所以只在拿到完整在线清单时才动手。
+        """
+        if not note.startswith("在线清单") or not self._sizes:
+            return
+        alive = set(self._library)
+        stale = [name for name in self._sizes if name not in alive]
+        if not stale:
+            return
+        for name in stale:
+            self._sizes.pop(name, None)
+        self._cached_count = len(self._sizes)
+        self._mark_dirty()
 
     def _apply_filter(self):
         keyword = self.search_edit.text().strip().lower()
@@ -258,10 +294,11 @@ class ModelManagerDialog(QDialog):
         self._prefetch_sizes()
 
     def _prefetch_sizes(self, limit: int = 12):
-        """把可见行里还没体积的模型排进队列，由单个后台线程串行抓取。
+        """把可见行里本次会话还没确认过的模型排进队列，由后台线程串行抓取。
 
         首页没有体积数据，只能一模型一次详情页请求；串行 + 队列可避免
-        一次向官方发上百个并发请求。
+        一次向官方发上百个并发请求。缓存里已有的模型也会重抓一次，
+        用来刷新体积——跳过判断用的是 _fresh 而不是 _sizes。
         """
         if not self.library_list.isVisible():
             return
@@ -270,7 +307,7 @@ class ModelManagerDialog(QDialog):
         for i in range(top, bottom):
             item = self.library_list.item(i)
             name = item.data(Qt.ItemDataRole.UserRole) if item else ""
-            if (not name or name in self._sizes or name in self._size_pending
+            if (not name or name in self._fresh or name in self._size_pending
                     or name in self._size_queue):
                 continue
             self._size_queue.append(name)
@@ -296,13 +333,30 @@ class ModelManagerDialog(QDialog):
 
     def _on_size_ready(self, name: str, size: str):
         self._size_pending.discard(name)
-        self._sizes[name] = size
+        # 无论成功与否都算本次已确认，避免失败后在同一会话里反复重试
+        self._fresh.add(name)
         if not size:
+            return  # 抓取失败时保留缓存里的旧值
+        if self._sizes.get(name) == size:
             return
+        self._sizes[name] = size
+        self._mark_dirty()
         for i in range(self.library_list.count()):
             item = self.library_list.item(i)
             if item.data(Qt.ItemDataRole.UserRole) == name:
                 item.setText(self._with_size(name))
+
+    def _mark_dirty(self):
+        """体积有变化，攒一小会儿再统一写盘。"""
+        self._sizes_dirty = True
+        self._save_timer.start(1500)
+
+    def _flush_sizes(self):
+        """把内存里的体积落盘；没变化就跳过。"""
+        if not self._sizes_dirty:
+            return
+        self._sizes_dirty = False
+        model_cache.save(self._sizes)
 
     def _on_library_selected(self, current, _previous):
         if current is None:
@@ -323,11 +377,14 @@ class ModelManagerDialog(QDialog):
 
     def _on_tags_ready(self, tags, desc, name):
         self._tags = tags
-        # 详情页里已经有体积了，顺手回填列表，省一次请求
+        # 详情页里已经有体积了，顺手回填列表并缓存，省一次请求
         size = ollama_catalog.size_label(tags)
         if size:
-            self._sizes[name] = size
+            self._fresh.add(name)
             self._size_pending.discard(name)
+            if self._sizes.get(name) != size:
+                self._sizes[name] = size
+                self._mark_dirty()
             for i in range(self.library_list.count()):
                 item = self.library_list.item(i)
                 if item.data(Qt.ItemDataRole.UserRole) == name:
@@ -485,3 +542,9 @@ class ModelManagerDialog(QDialog):
     def chosen_model(self) -> str:
         """用户选定的模型名；取消或关闭时为空。"""
         return self._chosen
+
+    def done(self, result):
+        """关闭前把还没落盘的体积写掉，免得最后抓到的几条白抓。"""
+        self._save_timer.stop()
+        self._flush_sizes()
+        super().done(result)

@@ -11,7 +11,7 @@
 ; 缺引擎弹窗引导去官网装，缺模型自动下载。
 
 #define MyAppName "看剧字幕"
-#define MyAppVersion "1.3.0"
+#define MyAppVersion "1.4.0"
 #define MyAppExeName "KanJuZimu.exe"
 #define MyAppId "{{A7C4E2F1-9B3D-45A6-8E17-2C5F0B4D7A93}}"
 
@@ -40,6 +40,13 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; 程序 + 语音模型 + CUDA 库约 2 GB，留足余量避免装到一半失败
 DiskSpanning=no
+; 程序启动时创建同名互斥量（见 single_instance.py），安装程序据此识别旧版本是否
+; 还在运行。悬浮窗是无边框置顶窗口，单靠 Restart Manager 发 WM_CLOSE 不一定关得掉，
+; 所以下面 [Code] 里另有强制结束的兜底。
+AppMutex=KanJuZimu_SingleInstance_Mutex
+CloseApplications=yes
+; 装完由 [Run] 里的选项决定要不要启动，不在这里自动重启
+RestartApplications=no
 
 [Languages]
 Name: "chinesesimplified"; MessagesFile: "ChineseSimplified.isl"
@@ -141,6 +148,29 @@ begin
       Exit;
     end;
   end;
+end;
+
+{ 旧版本还在运行时先强杀，再开始复制文件。
+
+  悬浮窗是无边框置顶窗口，卡在弹窗上时 Restart Manager 发 WM_CLOSE 也关不掉，
+  安装程序只能报「无法关闭」却指不出具体原因。这里直接结束进程，最可靠。
+  主程序退出时其拉起的 ollama serve 由作业对象连带终止，不会留下后台残留。 }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Result := '';
+  if not CheckForMutexes('KanJuZimu_SingleInstance_Mutex') then
+    Exit;
+
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '',
+       SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(1500);
+
+  { 仍能查到互斥量，说明进程没被结束（例如它以管理员权限运行、当前安装不是） }
+  if CheckForMutexes('KanJuZimu_SingleInstance_Mutex') then
+    Result := '看剧字幕 正在运行，且无法自动关闭。' + #13#10#13#10 +
+              '请手动关闭它的窗口，或在任务管理器里结束 KanJuZimu.exe 后点「重试」。';
 end;
 
 procedure InitializeWizard();

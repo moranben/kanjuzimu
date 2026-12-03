@@ -14,13 +14,16 @@ import urllib.request
 
 import config as cfg
 import paths
+import win_job
 
 # Windows 下隐藏控制台窗口
 _CREATE_NO_WINDOW = 0x08000000
 _SERVE_LOG = "ollama_serve.log"
 
-# 记录由本程序拉起的服务进程，供退出时统一清理
-_spawned = None
+# 记录由本程序拉起的服务进程，供退出时统一清理。
+# 用列表而不是单个变量：服务可能被重新拉起多次，单变量会丢掉前面的句柄，
+# 那几份就再也按 PID 收不掉了。
+_spawned_procs = []
 
 
 def find_exe():
@@ -126,6 +129,12 @@ def ensure_ready(log=print, wait_seconds: int = 90):
         if sink is not subprocess.DEVNULL:
             sink.close()
 
+    # 绑进作业对象：主程序被强制结束（安装程序关闭旧版本、任务管理器结束）时，
+    # 这里的 finally 跑不到，靠作业对象让系统连带收掉 serve，避免留下孤儿进程
+    # 一直占着模型文件，导致下次安装提示「文件正在使用」。
+    if not win_job.attach(proc):
+        log("[服务] 未能绑定进程组，退出时仍会尝试手动关闭")
+
     log("正在启动本地翻译服务，首次加载模型约需十几秒...")
     deadline = time.time() + wait_seconds
     while time.time() < deadline:
@@ -135,8 +144,7 @@ def ensure_ready(log=print, wait_seconds: int = 90):
                 return True, None, "端口已有其他 Ollama 实例在服务"
             return False, None, "翻译服务异常退出：{}".format(_tail(log_path) or "见日志")
         if is_alive(timeout=1.0):
-            global _spawned
-            _spawned = proc
+            _spawned_procs.append(proc)
             return True, proc, "已启动本地翻译服务"
         time.sleep(0.5)
 
@@ -163,10 +171,16 @@ def stop(proc):
 
 
 def stop_spawned():
-    """关闭由本程序拉起的服务，程序退出时调用。"""
-    global _spawned
-    stop(_spawned)
-    _spawned = None
+    """关闭由本程序拉起的服务，程序退出时调用。
+
+    只按 PID 收自己有句柄的进程，用户自己启动的 Ollama（桌面版、命令行）一律不碰。
+    程序启动时若发现服务已在运行就直接复用，那种情况这里没有可收的进程，退出时
+    那个服务继续跑着，属于预期行为。
+    """
+    global _spawned_procs
+    procs, _spawned_procs = _spawned_procs, []
+    for proc in procs:
+        stop(proc)
 
 
 def pull_model(name: str = None, on_progress=None, host: str = None):

@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import QApplication
 import config as cfg
 import ollama_launcher
 import settings
+import single_instance
 import updater
 from audio_capture import AudioCapture
 from devices import available_devices
@@ -263,6 +264,11 @@ def pipeline(segment_queue: queue.Queue, window: SubtitleWindow):
 
 def main():
     setup_console()
+    # 同一个互斥量既用于拒绝第二个实例（两个实例抢同一个输出设备会让字幕来回跳），
+    # 也是安装程序判断「旧版本还开着」的依据，名称必须与 installer.iss 的 AppMutex 一致。
+    if not single_instance.acquire():
+        single_instance.warn_already_running()
+        return
     ui = settings.ui_state()
     lang_name = {"en": "英译中", "ja": "日译中"}.get(ui["lang"], ui["lang"])
     print("=" * 50)
@@ -375,7 +381,7 @@ def main():
         if capture is not None:
             capture.stop()
         segment_queue.put(None)
-        # 只关闭本程序拉起的服务，用户自己的 Ollama 不受影响
+        # 只关本程序拉起的服务；用户自己开的 Ollama 不动，那种情况这里是空操作
         ollama_launcher.stop_spawned()
         print("[退出] 已清理资源")
     sys.exit(code)

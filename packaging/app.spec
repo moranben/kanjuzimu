@@ -37,6 +37,11 @@ hiddenimports = [
     "settings_dialog",
     "ollama_catalog",
     "model_dialog",
+    # 模型体积的本地缓存，由 model_dialog 使用
+    "model_cache",
+    # 进程清理与单实例：只用 ctypes 调 Win32 API，显式声明避免被裁掉
+    "win_job",
+    "single_instance",
 ]
 
 analysis = Analysis(

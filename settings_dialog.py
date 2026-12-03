@@ -50,6 +50,8 @@ class TranslateSettingsDialog(QDialog):
         self.setWindowTitle("翻译引擎设置")
         self.setMinimumWidth(480)
         self.setStyleSheet(DIALOG_QSS)
+        # 主窗口是无边框置顶悬浮窗，设置框不置顶就会被压在它下面，看不见也点不到
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self._saved = settings.load()
         self._saved_key = settings.decrypt_key(self._saved.get("api_key_enc", ""))
         # 记录上一次生效的服务商，用来区分「用户真的切换了」和「初始化时的刷新」
