@@ -295,6 +295,9 @@ class SubtitleBridge(QObject):
     engine_label = pyqtSignal(str)
     # 检查更新在后台线程完成，用 object 直接传发布信息字典
     update_ready = pyqtSignal(object)
+    # 用户主动点「更新」按钮：请求检查 / 拿回结果（含失败原因）
+    update_requested = pyqtSignal()
+    update_checked = pyqtSignal(object)
 
 LANG_LABELS = {"en": "英", "ja": "日"}
 # 计算设备的显示名（内部代码仍是 cpu / cuda，只影响界面文字）
@@ -315,6 +318,7 @@ class SubtitleWindow(QWidget):
         self.bridge.ask_engine.connect(self._on_ask_engine)
         self.bridge.engine_label.connect(self.set_engine_label)
         self.bridge.update_ready.connect(self.set_update_info)
+        self.bridge.update_checked.connect(self._on_update_checked)
         self._drag_pos = None
         # 上次关掉前调过的界面参数（透明度/句长/语言/设备），没有记录则用 config 默认值
         self._ui = settings.ui_state()
@@ -413,12 +417,12 @@ class SubtitleWindow(QWidget):
         self.opacity_caption = QLabel("底色")
         self.opacity_caption.setObjectName("opacity")
         # 不给固定宽度会被横排压缩，两个字挤成一团
-        self.opacity_caption.setFixedWidth(30)
+        self.opacity_caption.setFixedWidth(28)
         box_lay.addWidget(self.opacity_caption)
         self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
         self.opacity_slider.setRange(int(cfg.WINDOW_OPACITY_MIN * 100), 100)
         self.opacity_slider.setValue(init_op)
-        self.opacity_slider.setFixedWidth(80)
+        self.opacity_slider.setFixedWidth(64)
         self.opacity_slider.setToolTip("拖动调整字幕底色透明度，不影响文字")
         self.opacity_slider.valueChanged.connect(self._on_opacity_changed)
         box_lay.addWidget(self.opacity_slider)
@@ -438,7 +442,7 @@ class SubtitleWindow(QWidget):
         len_lay.setSpacing(4)
         self.length_caption = QLabel("句长")
         self.length_caption.setObjectName("opacity")
-        self.length_caption.setFixedWidth(30)
+        self.length_caption.setFixedWidth(28)
         len_lay.addWidget(self.length_caption)
         self.length_spin = QSpinBox()
         self.length_spin.setObjectName("length")
@@ -448,7 +452,7 @@ class SubtitleWindow(QWidget):
         self.length_spin.setSuffix(" 秒")
         # 隐藏上下箭头，样式在深色胶囊里更好控；用键盘或滚轮调整
         self.length_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.length_spin.setFixedWidth(64)
+        self.length_spin.setFixedWidth(56)
         self.length_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.length_spin.setToolTip(
             "一段音频最长多少秒，超过就强制切句\n"
@@ -488,6 +492,11 @@ class SubtitleWindow(QWidget):
         self.lang_btn.setToolTip("点击切换 英译中 / 日译中")
         self.lang_btn.clicked.connect(self._toggle_language)
         top.addWidget(self.lang_btn)
+        self.update_btn = QPushButton("更新")
+        self.update_btn.setObjectName("update")
+        self.update_btn.setToolTip("检查 GitHub 上是否有新版本")
+        self.update_btn.clicked.connect(self._on_update_clicked)
+        top.addWidget(self.update_btn)
         self.close_btn = QPushButton("×")
         self.close_btn.setObjectName("close")
         self.close_btn.setFixedSize(20, 20)
@@ -822,6 +831,28 @@ class SubtitleWindow(QWidget):
         box.exec()
         if box.clickedButton() is go:
             webbrowser.open(info.get("url") or cfg.UPDATE_PAGE)
+
+    def _on_update_clicked(self):
+        """主动检查更新：按钮暂时置灰，结果回来后恢复。"""
+        self.update_btn.setEnabled(False)
+        self.update_btn.setText("检查中")
+        self.bridge.update_requested.emit()
+
+    def _on_update_checked(self, payload):
+        """手动检查的结果：有更新弹详情，没更新说明，失败说明原因。"""
+        self.update_btn.setEnabled(True)
+        self.update_btn.setText("更新")
+        info = payload.get("info")
+        error = payload.get("error", "")
+        if info:
+            self.set_update_info(info)
+            self._show_update_dialog()
+        elif error:
+            QMessageBox.warning(self, "检查更新失败",
+                                "无法连接 GitHub：{}".format(str(error)[:200]))
+        else:
+            QMessageBox.information(
+                self, "检查更新", "当前已是最新版本 {}".format(cfg.APP_VERSION))
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:

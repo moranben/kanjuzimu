@@ -32,8 +32,8 @@ def is_newer(latest: str, current: str) -> bool:
     return a > b
 
 
-def fetch_latest(timeout: float = 6.0):
-    """取最新发布信息，返回 {'tag','name','url','notes'}；失败返回 None。"""
+def _request_latest(timeout: float):
+    """请求 GitHub；网络或格式异常直接抛出，供两种调用方分别处理。"""
     req = urllib.request.Request(
         cfg.UPDATE_API,
         headers={
@@ -41,13 +41,15 @@ def fetch_latest(timeout: float = 6.0):
             "Accept": "application/vnd.github+json",
         },
     )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", "ignore"))
-    except Exception:
-        return None
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", "ignore"))
     if not isinstance(data, dict):
-        return None
+        raise ValueError("返回格式异常")
+    return data
+
+
+def _pack(data: dict):
+    """把 GitHub 的发布数据压成界面需要的字段。"""
     tag = (data.get("tag_name") or "").strip()
     if not tag:
         return None
@@ -59,9 +61,29 @@ def fetch_latest(timeout: float = 6.0):
     }
 
 
+def fetch_latest(timeout: float = 6.0):
+    """取最新发布信息，返回 {'tag','name','url','notes'}；失败返回 None。"""
+    try:
+        return _pack(_request_latest(timeout))
+    except Exception:
+        return None
+
+
 def check(current: str = None):
-    """有新版本时返回发布信息，否则返回 None。"""
+    """有新版本时返回发布信息，否则返回 None（启动时的静默检查用）。"""
     info = fetch_latest()
     if not info:
         return None
     return info if is_newer(info["tag"], current or cfg.APP_VERSION) else None
+
+
+def check_detailed(current: str = None, timeout: float = 6.0):
+    """返回 (info, error)，供用户主动点按钮时区分「已是最新」和「网络失败」。"""
+    try:
+        data = _request_latest(timeout)
+    except Exception as exc:
+        return None, str(exc)
+    info = _pack(data)
+    if not info or not is_newer(info["tag"], current or cfg.APP_VERSION):
+        return None, ""
+    return info, ""

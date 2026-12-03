@@ -305,20 +305,32 @@ def main():
     window.bridge.engine_changed.connect(on_engine_changed)
     window.show()
 
-    def check_update():
+    def check_update(manual=False):
         """后台查一次 GitHub 最新发布。
 
-        断网、超时、接口异常一律静默——本地模式必须保证离线可用，
-        检查更新不能变成启动阻塞或错误弹窗。
+        启动时检查（manual=False）断网一律静默；用户主动点按钮时才回传失败原因。
         """
+        if manual:
+            info, error = updater.check_detailed(cfg.APP_VERSION)
+            try:
+                window.bridge.update_checked.emit({"info": info, "error": error})
+            except RuntimeError:
+                pass  # 窗口已销毁，忽略
+            return
+
         info = updater.check(cfg.APP_VERSION)
         if not info:
             return
         try:
             window.bridge.update_ready.emit(info)
         except RuntimeError:
-            pass  # 窗口已销毁，忽略
+            pass
 
+    def on_update_requested():
+        threading.Thread(target=check_update, kwargs={"manual": True},
+                         daemon=True, name="update-button").start()
+
+    window.bridge.update_requested.connect(on_update_requested)
     threading.Thread(target=check_update, daemon=True, name="update-check").start()
 
     capture = None
