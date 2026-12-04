@@ -91,6 +91,8 @@ def default_settings() -> dict:
         "ui_opacity": -1,
         "ui_max_speech_sec": 0,
         "ui_min_segment_sec": 0,
+        # 字幕区固定高度（像素），0 表示没设置过，取 config 里的默认值
+        "ui_subtitle_height": 0,
         "ui_lang": "",
         "ui_device": "",
         # 声音来源：WASAPI 环回设备名（对应扬声器/耳机等输出设备），空表示跟随默认输出
@@ -104,6 +106,7 @@ _UI_KEYS = {
     "opacity": "ui_opacity",
     "max_speech_sec": "ui_max_speech_sec",
     "min_segment_sec": "ui_min_segment_sec",
+    "subtitle_height": "ui_subtitle_height",
     "lang": "ui_lang",
     "device": "ui_device",
     "audio_device": "ui_audio_device",
@@ -138,6 +141,13 @@ def ui_state() -> dict:
     if not cfg.MIN_SEGMENT_SEC_MIN <= min_sec <= cfg.MIN_SEGMENT_SEC_MAX:
         min_sec = int(round(cfg.MIN_SEGMENT_MS / 1000))
 
+    try:
+        area_h = int(data.get("ui_subtitle_height", 0))
+    except (TypeError, ValueError):
+        area_h = 0
+    if not cfg.SUBTITLE_HEIGHT_MIN <= area_h <= cfg.SUBTITLE_HEIGHT_MAX:
+        area_h = cfg.SUBTITLE_AREA_HEIGHT
+
     lang = (data.get("ui_lang") or "").strip()
     if lang not in cfg.LANG_MODELS:
         lang = cfg.SOURCE_LANG
@@ -146,6 +156,7 @@ def ui_state() -> dict:
         "opacity": opacity,
         "max_speech_sec": seconds,
         "min_segment_sec": min_sec,
+        "subtitle_height": area_h,
         "lang": lang,
         # 设备是否真的可用由 devices 检测结果决定，这里只管记住用户的选择
         "device": (data.get("ui_device") or "").strip(),

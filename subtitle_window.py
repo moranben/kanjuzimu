@@ -4,13 +4,14 @@
 from PyQt6.QtCore import Qt, pyqtSignal, QObject, QPointF, QEvent, QRectF, QTimer, QPoint
 from PyQt6.QtGui import (
     QFont, QPainter, QColor, QPen, QBrush, QPainterPath, QTextLayout, QTextOption,
-    QAction, QActionGroup,
+    QAction, QActionGroup, QPixmap,
 )
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QPushButton, QHBoxLayout, QLayout, QSlider,
     QMessageBox, QSpinBox, QAbstractSpinBox, QDialog, QApplication,
     QMenu, QWidgetAction,
 )
+import math
 import webbrowser
 
 import config as cfg
@@ -97,25 +98,50 @@ class HistoryView(QWidget):
     ENTRY_GAP = 3          # 同一条里英文与中文的间距
     ENTRY_SPACING = 12     # 两条字幕之间的间距
 
+    # 每条字幕预渲染成位图缓存：描边要逐行构造字形路径（实测单帧 33ms），
+    # 缓存后重绘只是 blit，透明与不透明一个速度。上限避免长会话吃内存。
+    PIX_CACHE_LIMIT = 32
+    PIX_PAD_X = 4          # 左右留给描边的余量
+    PIX_PAD_Y = 2          # 上下余量，避免圆头描边被裁
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.entries = []          # [(原文, 译文), ...]
         self.scroll = 0            # 距底部的像素偏移，0 表示贴在最新一条
         self._items = []           # 排版缓存
+        self._pix = []             # 与 _items 等长的位图缓存，None 表示还没渲染
         self._width = cfg.WINDOW_WIDTH - 28
         self._en_font = QFont("Microsoft YaHei", cfg.EN_FONT_SIZE)
         self._zh_font = QFont("Microsoft YaHei", cfg.ZH_FONT_SIZE)
         self._en_color = QColor("#dfe7f0")
         self._zh_color = QColor("#ffffff")
         self._outline_color = QColor(0, 0, 0, 235)
+        # 底色透出画面时需要黑色描边保证可读；底色足够不透明时描边纯属浪费，
+        # 而它占了重绘九成开销（实测 33ms → 0.8ms）
+        self._outline = True
 
     # ---------- 对外接口 ----------
+
+    def set_outline_enabled(self, enabled: bool):
+        """开关文字描边。
+
+        描边要逐行把字形拼成路径再描一次，长段落上开销极大；底色不透明度够高时
+        完全不需要它。命中缓存的位图不受影响，切换时清掉缓存即可。
+        """
+        enabled = bool(enabled)
+        if enabled != self._outline:
+            self._outline = enabled
+            self._pix = [None] * len(self._items)
+            self.update()
 
     def set_available_width(self, width: int):
         """文字可用宽度变化时重排。"""
         width = max(120, int(width))
         if width != self._width:
             self._width = width
+            # 宽度变了，已有排版与位图全部失效，必须全量重来
+            self._items = []
+            self._pix = []
             self._rebuild()
 
     def set_entries(self, entries):
@@ -123,10 +149,19 @@ class HistoryView(QWidget):
 
         停在最新时自动贴底；正在回看时把偏移一起推上去，让视口停在原来那段
         文字上——否则新字幕顶进来，正在读的那句会往下滑走。
+
+        只从第一条与缓存不同的位置开始重排，前面没动的条目直接复用，
+        避免长会话里每次更新都全量折行。
         """
         before = self._content_height()
-        self.entries = list(entries)
-        self._rebuild()
+        new = list(entries)
+        old = self.entries
+        start = 0
+        limit = min(len(old), len(new))
+        while start < limit and old[start] == new[start]:
+            start += 1
+        self.entries = new
+        self._rebuild(start)
         if self.scroll > 0:
             self.scroll += max(0.0, self._content_height() - before)
         self.scroll = max(0, min(self.scroll, self.max_scroll()))
@@ -178,13 +213,42 @@ class HistoryView(QWidget):
         layout.endLayout()
         return layout, y
 
-    def _rebuild(self):
-        self._items = []
-        for english, chinese in self.entries:
-            en_lay, en_h = self._layout_text(english, self._en_font, self._width)
+    def _rebuild(self, from_index: int = 0):
+        """重排条目，from_index 之前的复用缓存。
+
+        流式译文每 50ms 就替换一次最后一条，若每次都把几十条长文本从头折行，
+        主线程会被拖住，表现为收音和翻译一起卡。这里只重排变化的那几条，
+        并且英文原文没变时连它的排版也直接复用。
+        """
+        old = self._items
+        items = list(old[:from_index]) if from_index > 0 else []
+        for i in range(from_index, len(self.entries)):
+            english, chinese = self.entries[i]
+            if i < len(old) and old[i][0] == english:
+                en_lay, en_h = old[i][1], old[i][2]
+            else:
+                en_lay, en_h = self._layout_text(english, self._en_font, self._width)
             zh_lay, zh_h = (self._layout_text(chinese, self._zh_font, self._width)
                             if chinese else (None, 0.0))
-            self._items.append((english, en_lay, en_h, chinese, zh_lay, zh_h))
+            items.append((english, en_lay, en_h, chinese, zh_lay, zh_h))
+        self._items = items
+        # 位图缓存与条目索引对齐：重排过的部分（含被删掉的）一律作废
+        if len(self._pix) > from_index:
+            del self._pix[from_index:]
+        if len(self._pix) < len(items):
+            self._pix.extend([None] * (len(items) - len(self._pix)))
+
+    def drop_front(self, count: int):
+        """从头部丢掉 count 条（历史超上限时），让缓存与条目保持索引对齐。
+
+        不这样做的话，每次裁掉最旧一条都会让前面所有条目错位，下一次更新
+        只能全量重排；对齐后依然只动变化的那一条。
+        """
+        if count <= 0 or not self._items:
+            return
+        self.entries = self.entries[count:]
+        self._items = self._items[count:]
+        self._pix = self._pix[count:]
 
     def _entry_height(self, item) -> float:
         return item[2] + (self.ENTRY_GAP + item[5] if item[4] else 0)
@@ -203,6 +267,15 @@ class HistoryView(QWidget):
         return total + self.ENTRY_SPACING * (count - 1)
 
     def _viewport_height(self) -> float:
+        """实际可视高度。
+
+        必须以控件自身高度为准：窗口受最大高度限制后，这块区域会比
+        「按条数算出来的理想高度」矮，若仍按理想值算，max_scroll 恒为 0，
+        滚轮就完全失效（内容被窗口裁掉一截，却滚不动）。
+        """
+        h = self.height()
+        if h > 0:
+            return float(h)
         return min(self._content_height(), self._cap_height())
 
     # ---------- 绘制 ----------
@@ -224,16 +297,14 @@ class HistoryView(QWidget):
         # scroll 是"距内容底部的距离"：为 0 时内容底部贴住视口底部，
         # 往上滚则整块内容下移，所以这里要加而不是减
         bottom = self.height() + self.scroll
-        for item in reversed(self._items):
-            english, en_lay, en_h, chinese, zh_lay, zh_h = item
+        for i in range(len(self._items) - 1, -1, -1):
+            item = self._items[i]
             top = bottom - self._entry_height(item)
             if top < self.height():
-                self._paint_text(painter, english, en_lay, 0, top,
-                                 self._en_font, self._en_color, 3.0)
-                if zh_lay is not None:
-                    self._paint_text(painter, chinese, zh_lay, 0,
-                                     top + en_h + self.ENTRY_GAP,
-                                     self._zh_font, self._zh_color, 3.5)
+                pix = self._pixmap_at(i)
+                if pix is not None:
+                    painter.drawPixmap(
+                        QPointF(-self.PIX_PAD_X, top - self.PIX_PAD_Y), pix)
             bottom = top - self.ENTRY_SPACING
             if bottom < 0:
                 break
@@ -241,24 +312,82 @@ class HistoryView(QWidget):
         self._paint_position_bar(painter)
         painter.end()
 
+    def _pixmap_at(self, index: int):
+        """取第 index 条的位图；首次用到时渲染并缓存。
+
+        重绘只做位图搬运，不再每帧重建字形路径——透明模式下描边是真开销，
+        缓存后滚动、流式刷新、拖动窗口都不再受它拖累。
+        """
+        if index < 0 or index >= len(self._items):
+            return None
+        while len(self._pix) <= index:
+            self._pix.append(None)
+        pix = self._pix[index]
+        if pix is None:
+            pix = self._render_pixmap(self._items[index])
+            self._pix[index] = pix
+            self._trim_pix_cache()
+        return pix
+
+    def _render_pixmap(self, item):
+        """把一条字幕（英文 + 中文）画到透明位图上。"""
+        english, en_lay, en_h, chinese, zh_lay, zh_h = item
+        pad_x, pad_y = self.PIX_PAD_X, self.PIX_PAD_Y
+        w = max(1, int(round(self._width)) + pad_x * 2)
+        h = max(1, int(math.ceil(self._entry_height(item))) + pad_y * 2)
+        ratio = self.devicePixelRatioF() or 1.0
+        pix = QPixmap(int(round(w * ratio)), int(round(h * ratio)))
+        pix.setDevicePixelRatio(ratio)
+        pix.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(pad_x, pad_y)
+        en_outline = 3.0 if self._outline else 0.0
+        zh_outline = 3.5 if self._outline else 0.0
+        self._paint_text(painter, english, en_lay, 0, 0,
+                         self._en_font, self._en_color, en_outline)
+        if zh_lay is not None:
+            self._paint_text(painter, chinese, zh_lay, 0,
+                             en_h + self.ENTRY_GAP,
+                             self._zh_font, self._zh_color, zh_outline)
+        painter.end()
+        return pix
+
+    def _trim_pix_cache(self):
+        """丢弃最旧的位图，控制内存占用。
+
+        被丢的条目下次滚到时再渲染一次，代价只是一条（约 5ms），
+        远好过为几十条历史常驻几十兆。
+        """
+        alive = [i for i, pix in enumerate(self._pix) if pix is not None]
+        extra = len(alive) - self.PIX_CACHE_LIMIT
+        if extra <= 0:
+            return
+        for i in alive[:extra]:
+            self._pix[i] = None
+
     def _paint_text(self, painter, text, layout, x, y, font, color, outline_width):
-        """先描黑边再画正文，和 OutlineLabel 保持同样的观感。"""
+        """先描黑边再画正文，和 OutlineLabel 保持同样的观感。
+
+        outline_width 为 0 时跳过描边——深色底上本就清楚，省下的是每帧几十毫秒。
+        """
         painter.save()
         painter.translate(x, y)
-        path = QPainterPath()
-        for i in range(layout.lineCount()):
-            line = layout.lineAt(i)
-            start = line.textStart()
-            seg = text[start:start + line.textLength()].replace("\n", "")
-            if seg.strip():
-                path.addText(line.position() + QPointF(0, line.ascent()), font, seg)
-        if not path.isEmpty():
-            pen = QPen(self._outline_color, outline_width)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(path)
+        if outline_width > 0:
+            path = QPainterPath()
+            for i in range(layout.lineCount()):
+                line = layout.lineAt(i)
+                start = line.textStart()
+                seg = text[start:start + line.textLength()].replace("\n", "")
+                if seg.strip():
+                    path.addText(line.position() + QPointF(0, line.ascent()), font, seg)
+            if not path.isEmpty():
+                pen = QPen(self._outline_color, outline_width)
+                pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPath(path)
         painter.setPen(color)
         layout.draw(painter, QPointF(0, 0))
         painter.restore()
@@ -272,15 +401,15 @@ class HistoryView(QWidget):
         view = self._viewport_height()
         if content <= view + 1 or self.height() <= 0:
             return
-        bar_x = self.width() - 4
+        bar_x = self.width() - 6
         bar_h = max(18.0, self.height() * view / content)
         ratio = self.scroll / max(1.0, content - view)
         bar_y = (self.height() - bar_h) * (1.0 - ratio)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 90))
-        painter.drawRoundedRect(QRectF(bar_x, 0, 3, self.height()), 1.5, 1.5)
-        painter.setBrush(QColor(255, 255, 255, 200))
-        painter.drawRoundedRect(QRectF(bar_x, bar_y, 3, bar_h), 1.5, 1.5)
+        painter.setBrush(QColor(0, 0, 0, 110))
+        painter.drawRoundedRect(QRectF(bar_x, 0, 4, self.height()), 2, 2)
+        painter.setBrush(QColor(255, 255, 255, 220))
+        painter.drawRoundedRect(QRectF(bar_x, bar_y, 4, bar_h), 2, 2)
 
 
 class SubtitleBridge(QObject):
@@ -303,6 +432,12 @@ class SubtitleBridge(QObject):
     # 声音来源（扬声器/耳机等环回设备）切换
     audio_device_changed = pyqtSignal(str)
     audio_device_ready = pyqtSignal(str)
+    # 清空字幕时一并清掉识别上下文（换剧集后不让上一部的内容带偏新句子）
+    context_reset = pyqtSignal()
+    # 工作线程上报「某类活动开始/结束」，kind 为 listen / asr / trans，text 为空表示结束
+    activity = pyqtSignal(str, str)
+    # 采集线程检测到人声：状态行短暂显示「收音中」
+    voice = pyqtSignal()
 
 LANG_LABELS = {"en": "英", "ja": "日"}
 # 计算设备的显示名（内部代码仍是 cpu / cuda，只影响界面文字）
@@ -312,11 +447,17 @@ _DEVICE_LABELS = {"cpu": "处理器", "cuda": "显卡"}
 class SubtitleWindow(QWidget):
     """无边框、半透明、始终置顶的字幕窗口。"""
 
+    # 底色 alpha 低于此值就给文字描边：背景会透出亮画面，不描边会看不清；
+    # 高于此值说明底色基本不透明，描边只带来开销（单帧重绘差几十毫秒）
+    _OUTLINE_ALPHA = 200
+
     def __init__(self):
         super().__init__()
         self.bridge = SubtitleBridge()
         self.bridge.subtitle.connect(self._set_text)
         self.bridge.status.connect(self._set_status)
+        self.bridge.activity.connect(self._on_activity)
+        self.bridge.voice.connect(self._on_voice_active)
         self.bridge.busy.connect(self.set_busy)
         self.bridge.lang_label.connect(self.set_language)
         self.bridge.device_label.connect(self.set_device)
@@ -334,6 +475,8 @@ class SubtitleWindow(QWidget):
         self._lang = self._ui["lang"]
         self._device = self._ui["device"] or cfg.WHISPER_DEVICE
         self._audio_device = self._ui["audio_device"]
+        # 字幕区固定高度：窗口高度不再随内容伸缩，新字幕从底部往上推
+        self._subtitle_height = self._ui["subtitle_height"]
         self._available_devices = [("cpu", "处理器")]
         self._gpu_info = ""
         # 字幕历史：[(原文, 译文), ...]，_pending 记录回看期间又来了几条新字幕
@@ -343,6 +486,14 @@ class SubtitleWindow(QWidget):
         self._pending = 0
         # 状态行原文：发现新版本时要在它后面追加提示，不能把原状态丢了
         self._status_text = "就绪，等待音频..."
+        # 正在进行的活动：listen / asr / trans -> 简短文字。
+        # 识别与翻译现在是并行的两级线程，若各自直接改写状态行就会互相覆盖，
+        # 所以分开记录、统一渲染成一行，谁在干活都看得见。
+        self._activities = {}
+        # 采集层检测到人声时点亮「收音中」，一段时间没声音就回到「监听中」
+        self._voice_timer = QTimer(self)
+        self._voice_timer.setSingleShot(True)
+        self._voice_timer.timeout.connect(self._on_voice_idle)
         # 待提示的新版本信息；为空表示没有更新
         self._update_info = None
         # 界面参数改动很密（拖滑块会连发几十次），攒一下再写盘
@@ -363,7 +514,9 @@ class SubtitleWindow(QWidget):
         self._bg_alpha = self._alpha_for(self._ui["opacity"])
         self.setFixedWidth(cfg.WINDOW_WIDTH)
         self.setMinimumHeight(cfg.WINDOW_HEIGHT)
-        self.setMaximumHeight(cfg.WINDOW_MAX_HEIGHT)
+        # 高度改由 _fit_height 按「字幕区固定高度 + 顶栏与状态行」精确设定，
+        # 这里只留一个上限，够放最大的字幕区即可，不再用 WINDOW_MAX_HEIGHT 截断
+        self.setMaximumHeight(cfg.WINDOW_HEIGHT + cfg.SUBTITLE_HEIGHT_MAX)
         self.resize(cfg.WINDOW_WIDTH, cfg.WINDOW_HEIGHT)
 
         # 底色与圆角边框由 paintEvent 绘制，这里必须保持 root 透明，
@@ -387,6 +540,9 @@ class SubtitleWindow(QWidget):
             "QPushButton#settings { color: #cfd8e3; background: #2a2f36; border: 1px solid #3a3a3a; "
             "border-radius: 5px; font-size: 12px; padding: 1px 9px; }"
             "QPushButton#settings:hover { background: #38414b; }"
+            "QPushButton#clear { color: #cfd8e3; background: #2a2f36; border: 1px solid #3a3a3a; "
+            "border-radius: 5px; font-size: 12px; padding: 1px 9px; }"
+            "QPushButton#clear:hover { background: #38414b; }"
             "QMenu { background: #24272c; color: #e2e8f0; border: 1px solid #3a3f47; "
             "border-radius: 6px; padding: 4px; }"
             "QMenu::item { padding: 6px 12px; border-radius: 4px; }"
@@ -506,6 +662,33 @@ class SubtitleWindow(QWidget):
         self.min_segment_spin.valueChanged.connect(self._on_min_segment_changed)
         min_lay.addWidget(self.min_segment_spin)
 
+        # 字幕区固定高度：内容再多也只往上滚，窗口高度整场保持不变
+        self.subheight_box = QWidget()
+        self.subheight_box.setObjectName("lengthBox")
+        self.subheight_box.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        sh_lay = QHBoxLayout(self.subheight_box)
+        sh_lay.setContentsMargins(8, 2, 8, 2)
+        sh_lay.setSpacing(4)
+        self.subheight_caption = QLabel("区高")
+        self.subheight_caption.setObjectName("opacity")
+        self.subheight_caption.setFixedWidth(42)
+        sh_lay.addWidget(self.subheight_caption)
+        self.subheight_spin = QSpinBox()
+        self.subheight_spin.setObjectName("length")
+        self.subheight_spin.setRange(cfg.SUBTITLE_HEIGHT_MIN, cfg.SUBTITLE_HEIGHT_MAX)
+        self.subheight_spin.setSingleStep(20)
+        self.subheight_spin.setValue(self._subtitle_height)
+        self.subheight_spin.setSuffix(" px")
+        self.subheight_spin.setButtonSymbols(QAbstractSpinBox.ButtonSymbols.NoButtons)
+        self.subheight_spin.setFixedWidth(68)
+        self.subheight_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.subheight_spin.setToolTip(
+            "字幕区的固定高度\n"
+            "内容再多也只往上滚，窗口高度不再变化\n"
+            "调大：一次能看到更多句；调小：更少挡画面")
+        self.subheight_spin.valueChanged.connect(self._on_subtitle_height_changed)
+        sh_lay.addWidget(self.subheight_spin)
+
         # 翻看历史时才出现，显示当前位置和期间进来的新字幕条数。
         # 外层容器负责半透明底，标签只画文字——标签自己带背景时文字会发糊
         self.hist_box = QWidget()
@@ -536,6 +719,12 @@ class SubtitleWindow(QWidget):
         self.lang_btn.setToolTip("点击切换 英译中 / 日译中")
         self.lang_btn.clicked.connect(self._toggle_language)
         top.addWidget(self.lang_btn)
+        # 清空当前屏幕上的全部字幕（历史记录只在内存，清完即空）
+        self.clear_btn = QPushButton("清空")
+        self.clear_btn.setObjectName("clear")
+        self.clear_btn.setToolTip("清空当前屏幕上的全部字幕")
+        self.clear_btn.clicked.connect(self._clear_history)
+        top.addWidget(self.clear_btn)
         self.update_btn = QPushButton("更新")
         self.update_btn.setObjectName("update")
         self.update_btn.setToolTip("检查 GitHub 上是否有新版本")
@@ -558,6 +747,9 @@ class SubtitleWindow(QWidget):
         self.min_segment_action = QWidgetAction(self.settings_menu)
         self.min_segment_action.setDefaultWidget(self.min_segment_box)
         self.settings_menu.addAction(self.min_segment_action)
+        self.subheight_action = QWidgetAction(self.settings_menu)
+        self.subheight_action.setDefaultWidget(self.subheight_box)
+        self.settings_menu.addAction(self.subheight_action)
         self.model_action = QAction("模型设置…")
         self.model_action.triggered.connect(self._open_translate_settings)
         self.settings_menu.addAction(self.model_action)
@@ -578,6 +770,8 @@ class SubtitleWindow(QWidget):
         layout.addLayout(top)
 
         self.history_view = HistoryView()
+        # 底色够不透明就不用描边，省掉大部分重绘开销（见 set_outline_enabled）
+        self.history_view.set_outline_enabled(self._bg_alpha < self._OUTLINE_ALPHA)
         layout.addWidget(self.history_view)
 
         self.status_label = OutlineLabel("就绪，等待音频...")
@@ -593,6 +787,10 @@ class SubtitleWindow(QWidget):
         for target in (root, self.history_view, self.status_label,
                        self.hist_box, self.hist_label):
             target.installEventFilter(self)
+
+        # 一启动就把窗口撑到设定高度：否则第一句字幕出来时会突然变高，
+        # 看起来还是「窗口在跟着内容长」
+        self._fit_height()
 
     def closeEvent(self, event):
         """关闭字幕窗即退出整个程序。
@@ -614,6 +812,17 @@ class SubtitleWindow(QWidget):
     def show_status(self, text: str):
         """供工作线程调用，更新当前处理状态。"""
         self.bridge.status.emit(text)
+
+    def show_activity(self, kind: str, text: str):
+        """供工作线程调用：上报某类活动开始（text 非空）或结束（text 为空）。
+
+        kind：listen 监听/收音、asr 识别、trans 翻译。三类可以同时存在。
+        """
+        self.bridge.activity.emit(kind, text)
+
+    def show_voice(self):
+        """供采集线程调用：刚检测到人声。"""
+        self.bridge.voice.emit()
 
     def prompt_engine_install(self, reason: str):
         """供工作线程调用：翻译引擎缺失时弹窗引导安装。"""
@@ -698,6 +907,7 @@ class SubtitleWindow(QWidget):
     def _on_opacity_changed(self, value: int):
         """拖动滑块只改底色透明度，文字与控件始终实色。"""
         self._bg_alpha = self._alpha_for(value)
+        self.history_view.set_outline_enabled(self._bg_alpha < self._OUTLINE_ALPHA)
         self.opacity_value.setText("{}%".format(value))
         self.update()
         self._queue_ui(opacity=value)
@@ -716,6 +926,16 @@ class SubtitleWindow(QWidget):
         """最短段时长写回全局配置，采集线程下一句就按新值切句。"""
         cfg.MIN_SEGMENT_MS = seconds * 1000
         self._queue_ui(min_segment_sec=seconds)
+
+    def _on_subtitle_height_changed(self, px: int):
+        """字幕区高度立即生效，并记住这次选择。
+
+        只改字幕区高度、不动窗口宽度，所以不用重建排版，直接重算窗口高度即可。
+        """
+        self._subtitle_height = int(px)
+        self._fit_height()
+        self.update()
+        self._queue_ui(subtitle_height=int(px))
 
     def _queue_ui(self, **kwargs):
         """攒一批界面参数改动，600ms 没有新改动再落盘。"""
@@ -756,6 +976,28 @@ class SubtitleWindow(QWidget):
         painter.drawRoundedRect(rect, 8, 8)
         painter.end()
 
+    def _clear_history(self):
+        """清空屏幕上的全部字幕。
+
+        历史只存在内存里（日志另有一份留存），清空后窗口缩回初始高度，
+        回看状态与「有 N 条新」一并复位。
+        """
+        if not self._history:
+            self._set_status("字幕已清空")
+            self.bridge.context_reset.emit()
+            return
+        self._history = []
+        self._keys = []
+        self._pending = 0
+        # 置空后 set_entries 会把排版缓存与滚动位置一起归零
+        self.history_view.set_entries([])
+        self._fit_height()
+        self.update()
+        self._update_hist_label()
+        self._set_status("字幕已清空")
+        # 换剧集时上一部的台词不该再当作识别上下文
+        self.bridge.context_reset.emit()
+
     def _set_text(self, english: str, chinese: str, key=None):
         """收到新字幕：追加一条；key 相同则替换同一条的译文。
 
@@ -776,18 +1018,21 @@ class SubtitleWindow(QWidget):
         else:
             self._history[idx] = (english, chinese)
         if len(self._history) > cfg.HISTORY_LIMIT:
+            drop = len(self._history) - cfg.HISTORY_LIMIT
             self._history = self._history[-cfg.HISTORY_LIMIT:]
             self._keys = self._keys[-cfg.HISTORY_LIMIT:]
+            # 同步丢掉排版缓存的头几条，保持索引对齐，否则下次更新只能全量重排
+            self.history_view.drop_front(drop)
 
         following = self.history_view.following()
-        self.setFixedWidth(cfg.WINDOW_WIDTH)
         self.history_view.set_entries(self._history)
         if is_new and not following:
             self._pending += 1
         elif following:
             self._pending = 0
-        self._fit_height()
-        self.update()
+        # 只有窗口高度变了才整窗重绘；高度不变时 set_entries 已经刷过字幕区
+        if self._fit_height():
+            self.update()
         self._update_hist_label()
 
     def _update_hist_label(self):
@@ -828,51 +1073,91 @@ class SubtitleWindow(QWidget):
         self._update_hist_label()
         event.accept()
 
-    def _fit_height(self):
-        """按内容真实高度算窗口高度。
+    def _fit_height(self) -> bool:
+        """按「字幕区固定高度」算窗口高度，返回高度是否变化。
 
         adjustSize() 在这种「固定宽度 + 自动换行」的组合下会给偏大的值，
         窗口底部就空出一条底色带。这里直接按目标宽度自己算。
+
+        字幕区高度是用户设定的固定值，不再跟着内容长：内容超出就只往上滚，
+        窗口尺寸在整个播放过程中保持不变，也不会挡住旁边越来越多的画面。
         """
         lay = self._root_layout
         m = lay.contentsMargins()
         avail = cfg.WINDOW_WIDTH - m.left() - m.right()
 
-        # 滚动列表按可用宽度重排，再把它的高度钉死，交给布局按需分配
+        # 滚动列表按可用宽度重排
         self.history_view.set_available_width(avail)
-        view_h = int(round(self.history_view.desired_height()))
-        self.history_view.setFixedHeight(view_h)
 
         status_h = self.status_label.heightForWidth(avail)
         if status_h <= 0:
             status_h = self.status_label.sizeHint().height()
 
-        parts = [
-            max(self.opacity_box.sizeHint().height(),
-                self.settings_btn.sizeHint().height(),
-                self.hist_box.sizeHint().height()),
-            view_h,
-            status_h,
-        ]
-        total = (m.top() + m.bottom() + sum(parts)
-                 + lay.spacing() * (len(parts) - 1))
-        total = max(cfg.WINDOW_HEIGHT, min(total, cfg.WINDOW_MAX_HEIGHT))
-        self.setFixedHeight(total)
-        # 改完窗口高度立刻重排一次，否则子控件的几何要等下一轮事件循环才更新，
-        # 这一帧就会把文字画在旧位置上（表现为状态行被窗口下边缘裁掉）
-        lay.activate()
+        top_h = max(self.opacity_box.sizeHint().height(),
+                    self.settings_btn.sizeHint().height(),
+                    self.clear_btn.sizeHint().height(),
+                    self.hist_box.sizeHint().height())
+
+        # 标题栏与状态行固定占用，其余全给字幕区
+        overhead = m.top() + m.bottom() + top_h + status_h + lay.spacing() * 2
+        view_h = max(cfg.SUBTITLE_HEIGHT_MIN,
+                     min(int(self._subtitle_height), cfg.SUBTITLE_HEIGHT_MAX))
+        self.history_view.setFixedHeight(view_h)
+
+        total = int(round(overhead + view_h))
+        changed = total != self.height()
+        if changed:
+            self.setFixedHeight(total)
+            # 改完窗口高度立刻重排一次，否则子控件的几何要等下一轮事件循环才更新，
+            # 这一帧就会把文字画在旧位置上（表现为状态行被窗口下边缘裁掉）
+            lay.activate()
+        return changed
 
     def _set_status(self, text: str):
-        """状态行更新；发现新版本时在末尾追加一句可点击的提示。
+        """记录一条状态文本，再按当前活动合成状态行。
 
         更新提示不单独占一行，是因为状态行会被识别进度反复改写，
         这里每次重写都重新追加，提示才不会一闪而过。
         """
         self._status_text = text
-        line = text
+        self._render_status()
+
+    def _on_activity(self, kind: str, text: str):
+        """工作线程上报的活动变化：记下来后重绘状态行。"""
+        if text:
+            self._activities[kind] = text
+        else:
+            self._activities.pop(kind, None)
+        self._render_status()
+
+    def _on_voice_active(self):
+        """检测到人声：点亮「收音中」，1.5 秒没有新声音再撤掉。"""
+        if self._activities.get("listen") != "收音中":
+            self._activities["listen"] = "收音中"
+            self._render_status()
+        self._voice_timer.start(1500)
+
+    def _on_voice_idle(self):
+        """一段声音结束：撤掉「收音中」，回到常态提示。"""
+        if self._activities.pop("listen", None) is not None:
+            self._render_status()
+
+    def _render_status(self):
+        """把正在进行的活动与最近一条状态拼成状态行。
+
+        识别、翻译是「正在干活」，会盖住上一次的结果；「收音中」只作附加状态
+        挂在末尾——它若也参与遮蔽，就会把「完成 · 识别 2.1秒 + 翻译 6.4秒」
+        这种用户真正想看的信息永久盖掉。
+        """
+        busy = [self._activities[k] for k in ("trans", "asr")
+                if self._activities.get(k)]
+        line = "　·　".join(busy) if busy else self._status_text
+        listening = self._activities.get("listen")
+        if listening:
+            line = "{}　·　{}".format(line, listening) if line else listening
         if self._update_info:
             line = "{}　·　发现新版本 {}，点此查看".format(
-                text, self._update_info.get("tag", ""))
+                line, self._update_info.get("tag", ""))
         self.status_label.setText(line)
         self.update()
 

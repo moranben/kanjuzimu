@@ -26,6 +26,8 @@ class Transcriber:
         # 不传参时沿用 config 的初始值；界面切换时由工作线程传入
         lang = lang or cfg.SOURCE_LANG
         self.hotwords = self._build_hotwords(terms)
+        # 上一段识别结果，供下一段作上下文（见 _context_prompt）
+        self._last_text = ""
         device = device or cfg.WHISPER_DEVICE
         folder = cfg.LANG_MODELS.get(lang)
         if not folder:
@@ -66,6 +68,34 @@ class Transcriber:
         """用户改了术语表后热更新热词，避免重新加载 Whisper 模型。"""
         self.hotwords = self._build_hotwords(terms)
 
+    def reset_context(self) -> None:
+        """清空跨段上下文，换剧集或点了「清空」时调用。"""
+        self._last_text = ""
+
+    def _context_prompt(self) -> str:
+        """把上一段结尾作为本段的 initial_prompt。
+
+        段与段原本各认各的，指代和专名每段都得重新猜——"loved" 听成 "left"、
+        "Zheng Qinwen" 听成 "Juneteenth" 多半源于此。带上上一段结尾后模型
+        有上下文可依，衔接与专名都更稳。
+
+        只取结尾一小段：给太多会让模型倾向照抄上一段，而字幕最忌讳重复整句。
+        """
+        chars = int(cfg.ASR_CONTEXT_CHARS)
+        if chars <= 0:
+            return ""
+        text = (self._last_text or "").strip()
+        if len(text) < 8:
+            return ""
+        snippet = text[-chars:]
+        # 尽量从句边界起头，别把半句话喂给模型
+        for sep in (". ", "? ", "! ", "。"):
+            idx = snippet.find(sep)
+            if 0 <= idx < len(snippet) // 2:
+                snippet = snippet[idx + len(sep):]
+                break
+        return snippet.strip()
+
     @staticmethod
     def _resolve_model(folder: str, size: str):
         """返回 (模型来源, 是否强制离线)。
@@ -93,13 +123,18 @@ class Transcriber:
             beam_size=5,
             # 我们已有 Silero VAD 做切句，不再叠加 Whisper 自带 VAD
             vad_filter=False,
-            # 段间不继承前文：此前实测会让模型误判成「延续模式」照抄上一句。
-            # 专名问题改由热词解决，不改这个开关。
+            # 段内不继承前文（避免整段照抄），跨段上下文改由 initial_prompt 精确控制：
+            # 只喂上一段结尾，既补上衔接，又不会把整段前文塞进解码
             condition_on_previous_text=False,
+            initial_prompt=self._context_prompt() or None,
             hotwords=self.hotwords or None,
             word_timestamps=cfg.ASR_WORD_TIMESTAMPS,
             hallucination_silence_threshold=cfg.ASR_HALLUCINATION_SILENCE_THRESHOLD,
             log_prob_threshold=cfg.ASR_LOG_PROB_THRESHOLD,
         )
         text = " ".join(seg.text.strip() for seg in segments)
-        return text.strip()
+        text = text.strip()
+        # 只有真的识别出内容才更新上下文；空结果（被阈值过滤）不该污染下一句
+        if text:
+            self._last_text = text
+        return text

@@ -21,12 +21,16 @@ VAD_SILERO_THRESHOLD = 0.5
 # 加载 Silero 失败时自动回退到下面的能量判断
 # 音量均方根低于该值视为静音，背景音大的剧集可适当调高，如 0.02
 RMS_THRESHOLD = 0.012
-# 连续静音超过该毫秒数认为一句话结束
-SILENCE_MS = 600
+# 连续静音超过该毫秒数认为一句话结束。
+# 实测 600ms 时整段讲述几乎从不触发，句子全靠句长上限硬切、常常切在半个词上；
+# 400ms 能落在句间停顿处，一段就是一句完整的话（本机实测 44 段全部有完整句尾）
+SILENCE_MS = 400
 # 一句话最短时长（毫秒），低于此值丢弃，避免噪声
 MIN_SPEECH_MS = 250
-# 一句话最长时长（毫秒），超过后强制切句
-MAX_SPEECH_MS = 10000
+# 一句话最长时长（毫秒），超过后强制切句。
+# 本机 CPU 实测：60 秒段识别 26 秒 + 翻译 43 秒，字幕比声音慢 70 秒，越看越落；
+# 20 秒段识别 8~14 秒 + 翻译 12~17 秒，延迟约 25 秒且不积压，故默认取 20 秒。
+MAX_SPEECH_MS = 20000
 # 界面上「句长」输入框的取值范围（秒）。
 # Whisper 单窗口是 30 秒，超过后 faster-whisper 会自动开新窗口续跑，所以更长的段
 # 也能识别，只是识别耗时随长度上升（实测 30 秒 8.0 秒、60 秒 13.4 秒）。
@@ -40,6 +44,13 @@ MAX_SPEECH_SEC_MAX = 60
 MIN_SEGMENT_MS = 5000
 MIN_SEGMENT_SEC_MIN = 2
 MIN_SEGMENT_SEC_MAX = 30
+
+# ---------- 字幕区高度 ----------
+# 字幕区固定高度（像素）：窗口高度不再跟着内容变，新字幕始终从底部往上推。
+# 360 大约放 3~4 条短句，或 1~2 条长句。界面可调，范围见下。
+SUBTITLE_AREA_HEIGHT = 360
+SUBTITLE_HEIGHT_MIN = 200
+SUBTITLE_HEIGHT_MAX = 600
 
 # ---------- 语言切换 ----------
 # 启动时的初始语言："en" 英译中 / "ja" 日译中
@@ -60,13 +71,17 @@ ALLOW_MODEL_DOWNLOAD = not paths.is_frozen()
 
 # ---------- 识别纠错（幻觉抑制）----------
 # 术语表的原文侧会作为 Whisper hotwords 传入，提升 Zheng Qinwen / Elena Rybakina
-# 这类专有名词的识别率；最多取前 50 条，避免提示词过长反而干扰模型
-ASR_HOTWORD_LIMIT = 50
+# 这类专有名词的识别率。上限 30 条：热词与跨段上下文共用 Whisper 的提示长度
+# （约 224 token），条数太多会把上下文挤掉，反而两头不讨好。
+ASR_HOTWORD_LIMIT = 30
 # 幻觉抑制需要词级时间戳；开启后 CPU 解码会略慢，但能跳过静音段里的凭空字幕
 ASR_WORD_TIMESTAMPS = True
 ASR_HALLUCINATION_SILENCE_THRESHOLD = 1.0
 # 低于该对数概率的整段直接丢弃（默认 -1.0，收紧一点过滤最不可信的句子）
 ASR_LOG_PROB_THRESHOLD = -0.9
+# 跨段上下文：把上一段结尾这么多字符作为下一段的 initial_prompt。
+# 设 0 关闭。给太多会让模型倾向照抄上一段，100~240 之间比较稳。
+ASR_CONTEXT_CHARS = 200
 
 # ---------- 转录 ----------
 # 本机为 Intel 核显、无 N 卡，使用 cpu；有 N 卡时可改回 cuda
@@ -93,9 +108,10 @@ LOCAL_TIMEOUT = 120
 
 # ---------- 悬浮窗 ----------
 WINDOW_WIDTH = 980
-# 最小高度，实际高度随字幕内容自动伸缩；调小可减少短句时的留白
+# 窗口高度的下限（只影响布局初值）。字幕区高度固定，见 SUBTITLE_AREA_HEIGHT
 WINDOW_HEIGHT = 96
-# 字幕最多撑到这个高度，避免长句把窗口顶满屏
+# 旧版「字幕最多撑到这么高」的上限，已由可调的字幕区高度（SUBTITLE_AREA_HEIGHT）取代，
+# 仅作历史参考，代码不再引用
 WINDOW_MAX_HEIGHT = 520
 # 启动时的底色不透明度（0.0 ~ 1.0），只作用于背景，文字与控件始终实色
 # 运行中可用界面上的滑块实时调整
@@ -116,7 +132,7 @@ HISTORY_SCROLL_STEP = 48
 
 # ---------- 版本与更新 ----------
 # 改版本号时这三处要一致：这里、packaging/version_info.txt、packaging/installer.iss
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 GITHUB_REPO = "moranben/kanjuzimu"
 # 查最新发布；GitHub 匿名接口每小时限 60 次，只在启动时查一次
 UPDATE_API = "https://api.github.com/repos/{}/releases/latest".format(GITHUB_REPO)

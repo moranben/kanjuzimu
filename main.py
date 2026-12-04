@@ -151,115 +151,152 @@ def pipeline(segment_queue: queue.Queue, window: SubtitleWindow):
         window.show_status("翻译引擎就绪：" + translator.status_text())
     print("[流水线] 就绪，等待音频片段...")
 
-    while True:
-        item = segment_queue.get()
+    # 两级流水线：识别与翻译各自独立。串行处理时每一段都要「识别 + 翻译」全耗时
+    # 相加，段落一长就积压成几十秒延迟；拆开后前一段还在翻译，下一段音频已经在识别。
+    text_queue = queue.Queue()
 
-        # 处理语言 / 设备 / 翻译引擎切换指令
-        if isinstance(item, tuple) and len(item) == 2 and item[0] in (
-                "LANG", "DEVICE", "TRANSLATE"):
-            kind, value = item
+    def recognize_loop():
+        """第一级：音频 -> 原文。语言 / 设备 / 翻译引擎切换也在这里处理。"""
+        nonlocal transcriber, translator, lang, device, translate_on
+        while True:
+            item = segment_queue.get()
 
-            # 翻译引擎切换：只重建翻译器，不必重载语音模型
-            if kind == "TRANSLATE":
-                window.show_status("正在应用新的翻译引擎...")
+            # 处理语言 / 设备 / 翻译引擎切换指令
+            if isinstance(item, tuple) and len(item) == 2 and item[0] in (
+                    "LANG", "DEVICE", "TRANSLATE", "RESET_CTX"):
+                kind, value = item
+
+                # 清空字幕时同步清掉跨段上下文，换剧集后不带入上一部的内容
+                if kind == "RESET_CTX":
+                    transcriber.reset_context()
+                    print("[流水线] 已清空识别上下文")
+                    continue
+
+                # 翻译引擎切换：只重建翻译器，不必重载语音模型
+                if kind == "TRANSLATE":
+                    window.show_status("正在应用新的翻译引擎...")
+                    try:
+                        saved = settings.load()
+                        config_data = settings.resolved(saved)
+                        # 术语表可能变了：热词热更新，不必重载 Whisper 模型
+                        transcriber.set_terms(saved.get("terms"))
+                        if not config_data["is_local"]:
+                            # 云端也要有本地兜底，确保回落时不用再等模型冷启动
+                            ollama_launcher.ensure_ready(log=print)
+                        translator = Translator(config_data)
+                        translate_on = True
+                        window.bridge.engine_label.emit(engine_short_label())
+                        window.show_status("翻译引擎已切换：" + translator.status_text())
+                        print("[流水线] 翻译引擎已切换: {}".format(translator.status_text()))
+                    except Exception as exc:
+                        window.show_status("翻译引擎初始化失败，详见日志")
+                        print("[流水线] 翻译引擎初始化失败: {}".format(exc))
+                    continue
+
                 try:
-                    saved = settings.load()
-                    config_data = settings.resolved(saved)
-                    # 术语表可能变了：热词热更新，不必重载 Whisper 模型
-                    transcriber.set_terms(saved.get("terms"))
-                    if not config_data["is_local"]:
-                        # 云端也要有本地兜底，确保回落时不用再等模型冷启动
-                        ollama_launcher.ensure_ready(log=print)
-                    translator = Translator(config_data)
-                    translate_on = True
-                    window.bridge.engine_label.emit(engine_short_label())
-                    window.show_status("翻译引擎已切换：" + translator.status_text())
-                    print("[流水线] 翻译引擎已切换: {}".format(translator.status_text()))
+                    label = "语言" if kind == "LANG" else "计算设备"
+                    window.show_status("正在切换{}，加载模型...".format(label))
+                    # 用当前 lang + device 重建，避免切换一项丢失另一项
+                    transcriber = Transcriber(
+                        value if kind == "LANG" else lang,
+                        value if kind == "DEVICE" else device,
+                        terms=settings.load().get("terms"),
+                    )
+                    if kind == "LANG":
+                        lang = value
+                        name = {"en": "英译中", "ja": "日译中"}.get(value, value)
+                        window.show_status("已切换为" + name)
+                        print("[流水线] 语言已切换为 {}".format(name))
+                    else:
+                        device = value
+                        name = "显卡" if value == "cuda" else "处理器"
+                        window.show_status("已切换到" + name)
+                        print("[流水线] 计算设备已切换为 {}".format(name))
                 except Exception as exc:
-                    window.show_status("翻译引擎初始化失败，详见日志")
-                    print("[流水线] 翻译引擎初始化失败: {}".format(exc))
+                    window.show_status("切换失败，详见日志")
+                    print("[流水线] 切换失败: {}".format(exc))
+                finally:
+                    # 恢复按钮：无论成功失败都解除置灰，并回写实际生效的状态
+                    window.bridge.lang_label.emit(lang)
+                    window.bridge.device_label.emit(device)
+                    window.bridge.busy.emit(False)
                 continue
 
+            if item is None:
+                # 收尾：把结束标记传给翻译线程，让它处理完手上的再退出
+                text_queue.put(None)
+                return
+
+            audio = item
+            src_name = "日文" if lang == "ja" else "英文"
+            print("[流程] 收到音频片段，开始识别")
+            started = time.perf_counter()
+            # 识别与翻译是两级并行线程，各自上报自己的活动，由界面合成一行。
+            # 原来只在「不翻译」时才写状态，正常看剧时识别那几秒毫无提示
+            window.show_activity("asr", "识别中")
             try:
-                label = "语言" if kind == "LANG" else "计算设备"
-                window.show_status("正在切换{}，加载模型...".format(label))
-                # 用当前 lang + device 重建，避免切换一项丢失另一项
-                transcriber = Transcriber(
-                    value if kind == "LANG" else lang,
-                    value if kind == "DEVICE" else device,
-                    terms=settings.load().get("terms"),
-                )
-                if kind == "LANG":
-                    lang = value
-                    name = {"en": "英译中", "ja": "日译中"}.get(value, value)
-                    window.show_status("已切换为" + name)
-                    print("[流水线] 语言已切换为 {}".format(name))
-                else:
-                    device = value
-                    name = "显卡" if value == "cuda" else "处理器"
-                    window.show_status("已切换到" + name)
-                    print("[流水线] 计算设备已切换为 {}".format(name))
+                source_text = transcriber.transcribe(audio)
+                asr_time = time.perf_counter() - started
+                if not source_text:
+                    print("[流程] 识别结果为空，跳过（{:.2f}秒）".format(asr_time))
+                    continue
+                print("[流程] 识别完成 {:.2f}秒 | {}: {}".format(
+                    asr_time, src_name, source_text))
+                # 带上这一段的开关状态：翻译线程处理时 translate_on 可能已被改写
+                text_queue.put((source_text, asr_time, translate_on))
             except Exception as exc:
-                window.show_status("切换失败，详见日志")
-                print("[流水线] 切换失败: {}".format(exc))
+                window.show_status("识别失败，详见日志")
+                print("[识别] 处理片段失败: {}".format(exc))
             finally:
-                # 恢复按钮：无论成功失败都解除置灰，并回写实际生效的状态
-                window.bridge.lang_label.emit(lang)
-                window.bridge.device_label.emit(device)
-                window.bridge.busy.emit(False)
-            continue
+                window.show_activity("asr", "")
 
-        if item is None:
-            break
+    def translate_loop():
+        """第二级：原文 -> 中文。译文逐字填进同一条字幕。"""
+        while True:
+            item = text_queue.get()
+            if item is None:
+                return
+            source_text, asr_time, need_translate = item
+            key = object()
+            try:
+                if not need_translate:
+                    window.show_subtitle(source_text, "（未安装翻译引擎，仅显示原文）")
+                    window.show_status("仅识别完成 {:.2f}秒".format(asr_time))
+                    print("[字幕] {} | （未翻译）".format(source_text))
+                    continue
 
-        audio = item
-        started = time.perf_counter()
-        src_name = "日文" if lang == "ja" else "英文"
-        window.show_status("收到音频，正在识别" + src_name + "...")
-        print("[流程] 收到音频片段，开始识别")
-
-        source_text = ""
-        subtitle_key = None
-        try:
-            source_text = transcriber.transcribe(audio)
-            asr_time = time.perf_counter() - started
-            if not source_text:
-                window.show_status("识别结果为空，已跳过")
-                print("[流程] 识别结果为空，跳过（{:.2f}秒）".format(asr_time))
-                continue
-
-            print("[流程] 识别完成 {:.2f}秒 | {}: {}".format(asr_time, src_name, source_text))
-
-            if translate_on:
-                window.show_status("识别完成 {:.2f}秒，正在翻译成中文...".format(asr_time))
                 # 先放一条带省略号的草稿，译文逐字填进同一条；key 相同不做新增
-                subtitle_key = object()
-                window.show_subtitle(source_text, "…", subtitle_key)
+                window.show_subtitle(source_text, "…", key)
+                window.show_activity("trans", "翻译中")
+                window.show_status("正在翻译成中文...")
 
-                def on_chunk(part):
-                    window.show_subtitle(source_text, part or "…", subtitle_key)
+                def on_chunk(part, _text=source_text, _key=key):
+                    window.show_subtitle(_text, part or "…", _key)
 
+                started = time.perf_counter()
                 chinese = translator.translate_stream(source_text, lang, on_chunk)
-                total_time = time.perf_counter() - started
-                trans_time = total_time - asr_time
+                trans_time = time.perf_counter() - started
 
-                window.show_subtitle(source_text, chinese, subtitle_key)
+                window.show_subtitle(source_text, chinese, key)
                 window.show_status(
-                    "完成 · 识别 {:.2f}秒 + 翻译 {:.2f}秒 = 共 {:.2f}秒".format(
-                        asr_time, trans_time, total_time)
-                )
-                print("[流程] 翻译完成 {:.2f}秒，总计 {:.2f}秒".format(trans_time, total_time))
+                    "完成 · 识别 {:.2f}秒 + 翻译 {:.2f}秒".format(asr_time, trans_time))
+                print("[流程] 翻译完成 {:.2f}秒".format(trans_time))
                 print("[字幕] {} | {}".format(source_text, chinese))
-            else:
-                window.show_subtitle(source_text, "（未安装翻译引擎，仅显示原文）")
-                window.show_status("仅识别完成 {:.2f}秒".format(asr_time))
-                print("[字幕] {} | （未翻译）".format(source_text))
-        except Exception as exc:
-            if subtitle_key is not None:
+            except Exception as exc:
                 # 别把半句草稿留在字幕上，明确标出这句翻译失败
-                window.show_subtitle(source_text, "（翻译失败）", subtitle_key)
-            window.show_status("处理失败，详见日志")
-            print("[流水线] 处理片段失败: {}".format(exc))
+                window.show_subtitle(source_text, "（翻译失败）", key)
+                window.show_status("翻译失败，详见日志")
+                print("[翻译] 处理片段失败: {}".format(exc))
+            finally:
+                window.show_activity("trans", "")
+
+    asr_worker = threading.Thread(target=recognize_loop, daemon=True, name="asr")
+    trans_worker = threading.Thread(target=translate_loop, daemon=True, name="translate")
+    asr_worker.start()
+    trans_worker.start()
+    # 等两级都收尾，保持 pipeline 线程存活到结束
+    asr_worker.join()
+    trans_worker.join()
 
 
 def main():
@@ -362,10 +399,18 @@ def main():
 
     window.bridge.audio_device_changed.connect(on_audio_device_changed)
 
+    # 点「清空」时把识别上下文一起清掉，走同一条指令队列交给识别线程处理
+    window.bridge.context_reset.connect(
+        lambda: segment_queue.put(("RESET_CTX", None)))
+
     capture = None
     try:
-        capture = AudioCapture(segment_queue, ui["audio_device"])
+        # 检测到人声时回调界面点亮「收音中」，让人知道程序确实在听
+        capture = AudioCapture(segment_queue, ui["audio_device"],
+                               voice_cb=window.show_voice)
         capture.start()
+        # 常态提示放在基础状态里；检测到人声时另加「收音中」后缀
+        window.show_status("监听中，等待声音...")
     except Exception as exc:
         print("[音频] 捕获启动失败: {}".format(exc))
         window.show_status("音频捕获启动失败：{}".format(exc))
